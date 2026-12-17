@@ -172,6 +172,27 @@ export class CommandManager {
         };
     }
 
+    /**
+     * Detach the current undo/redo history (each diagram tab keeps its own)
+     * @returns {{undoStack: Command[], redoStack: Command[]}}
+     */
+    takeHistory() {
+        const history = { undoStack: this.undoStack, redoStack: this.redoStack };
+        this.undoStack = [];
+        this.redoStack = [];
+        return history;
+    }
+
+    /**
+     * Restore a history previously returned by takeHistory()
+     * @param {{undoStack: Command[], redoStack: Command[]}} [history]
+     */
+    restoreHistory(history) {
+        this.undoStack = history?.undoStack || [];
+        this.redoStack = history?.redoStack || [];
+        this.eventBus.emit(Events.HISTORY_CHANGED, this.getState());
+    }
+
     clear() {
         this.undoStack = [];
         this.redoStack = [];

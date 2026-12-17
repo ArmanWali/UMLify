@@ -26,6 +26,10 @@ export class Toolbar {
         // Listen for diagram type changes
         this.eventBus.on(Events.DIAGRAM_TYPE_CHANGED, this.handleDiagramTypeChanged.bind(this));
 
+        // Other components (shortcuts, controller) ask for a tool through the toolbar
+        // so the highlighted button always matches the active tool
+        this.eventBus.on(Events.TOOL_REQUESTED, ({ toolId }) => this.selectTool(toolId));
+
         // Setup common tool clicks and drag
         this.container.querySelectorAll('.tool[data-tool]').forEach(btn => {
             btn.addEventListener('click', () => this.selectTool(btn.dataset.tool));
@@ -41,6 +45,8 @@ export class Toolbar {
 
     handleDiagramTypeChanged({ plugin }) {
         this.renderDiagramTools(plugin);
+        // Tools of the previous diagram type no longer exist
+        this.selectTool('select');
     }
 
     renderDiagramTools(plugin) {

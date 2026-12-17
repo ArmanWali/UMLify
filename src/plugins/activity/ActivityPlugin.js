@@ -663,12 +663,12 @@ export class ActivityPlugin extends DiagramPlugin {
 }
 
 // Register shapes
-ShapeFactory.register('actInitial', ActivityInitial, { width: 30, height: 30 });
-ShapeFactory.register('actFinal', ActivityFinal, { width: 30, height: 30 });
-ShapeFactory.register('action', ActionNode, { width: 140, height: 50 });
-ShapeFactory.register('decision', DecisionNode, { width: 40, height: 40 });
-ShapeFactory.register('actForkJoin', ActivityForkJoin, { width: 100, height: 8 });
-ShapeFactory.register('swimlane', Swimlane, { width: 180, height: 400 });
-ShapeFactory.register('objectNode', ObjectNode, { width: 100, height: 50 });
-ShapeFactory.register('sendSignal', SendSignal, { width: 100, height: 40 });
-ShapeFactory.register('acceptEvent', AcceptEvent, { width: 100, height: 40 });
+ShapeFactory.register('actInitial', ActivityInitial, { width: 30, height: 30 }, 'activity');
+ShapeFactory.register('actFinal', ActivityFinal, { width: 30, height: 30 }, 'activity');
+ShapeFactory.register('action', ActionNode, { width: 140, height: 50 }, 'activity');
+ShapeFactory.register('decision', DecisionNode, { width: 40, height: 40 }, 'activity');
+ShapeFactory.register('actForkJoin', ActivityForkJoin, { width: 100, height: 8 }, 'activity');
+ShapeFactory.register('swimlane', Swimlane, { width: 180, height: 400 }, 'activity');
+ShapeFactory.register('objectNode', ObjectNode, { width: 100, height: 50 }, 'activity');
+ShapeFactory.register('sendSignal', SendSignal, { width: 100, height: 40 }, 'activity');
+ShapeFactory.register('acceptEvent', AcceptEvent, { width: 100, height: 40 }, 'activity');

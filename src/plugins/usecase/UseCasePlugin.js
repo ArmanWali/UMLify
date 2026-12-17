@@ -434,6 +434,6 @@ export class UseCasePlugin extends DiagramPlugin {
     onDeactivate() { console.log('Use Case Diagram plugin deactivated'); }
 }
 
-ShapeFactory.register('ucActor', UseCaseActor, { width: 50, height: 80 });
-ShapeFactory.register('usecase', UseCaseShape, { width: 140, height: 60 });
-ShapeFactory.register('system', SystemBoundary, { width: 300, height: 400 });
+ShapeFactory.register('ucActor', UseCaseActor, { width: 50, height: 80 }, 'usecase');
+ShapeFactory.register('usecase', UseCaseShape, { width: 140, height: 60 }, 'usecase');
+ShapeFactory.register('system', SystemBoundary, { width: 300, height: 400 }, 'usecase');

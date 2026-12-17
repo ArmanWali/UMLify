@@ -1,9 +1,29 @@
 /**
  * Connection - Base class for all diagram connections/arrows
+ *
+ * Geometry:
+ *  - Each end is attached to a shape. An end either picks the nearest side
+ *    automatically ('auto'), uses a fixed side anchor, or (for sequence
+ *    lifelines / activation bars) sits at a vertical offset from the shape's
+ *    top so the message moves together with its lifeline.
+ *  - Optional waypoints bend the line; routing can be 'straight' or 'orthogonal'.
+ *  - A connection whose source and target are the same shape is drawn as a loop.
  */
 
-import { Point, generateId, angleBetween, toDegrees } from '../utils/geometry.js';
+import { Point, generateId } from '../utils/geometry.js';
 import { EventBus, Events } from '../core/EventBus.js';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, attrs = {}) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+}
+
+function toPoint(p) {
+    return p instanceof Point ? p : new Point(p.x, p.y);
+}
 
 export class Connection {
     constructor(options = {}) {
@@ -15,22 +35,26 @@ export class Connection {
         this.source = {
             shapeId: options.sourceId || null,
             anchor: options.sourceAnchor || 'auto',
-            // For sequence diagrams: specific Y coordinate on lifeline
-            y: options.sourceY || null
+            // Vertical offset from the shape's top edge (lifeline messages)
+            offsetY: options.sourceOffsetY ?? null,
+            // Legacy absolute Y (files saved before offsets existed)
+            y: options.sourceY ?? null
         };
         this.target = {
             shapeId: options.targetId || null,
             anchor: options.targetAnchor || 'auto',
-            // For sequence diagrams: specific Y coordinate on lifeline
-            y: options.targetY || null
+            offsetY: options.targetOffsetY ?? null,
+            y: options.targetY ?? null
         };
 
         // Waypoints for custom routing
-        this.waypoints = options.waypoints || [];
+        this.waypoints = (options.waypoints || []).map(toPoint);
 
         // Properties
         this.properties = {
             label: options.label || '',
+            sourceLabel: '',
+            targetLabel: '',
             ...options.properties
         };
 
@@ -39,6 +63,7 @@ export class Connection {
             stroke: '#333333',
             strokeWidth: 1.5,
             lineStyle: 'solid', // 'solid', 'dashed', 'dotted'
+            routing: 'straight', // 'straight', 'orthogonal'
             sourceArrow: 'none',
             targetArrow: 'filled', // 'none', 'filled', 'open', 'diamond', 'diamond-filled', 'triangle'
             ...options.style
@@ -83,29 +108,56 @@ export class Connection {
     }
 
     /**
+     * Convert legacy absolute Y positions into offsets once shapes are linked.
+     */
+    normalizeEnds() {
+        for (const [end, shape] of [[this.source, this.sourceShape], [this.target, this.targetShape]]) {
+            if (shape && end.y !== null && end.y !== undefined && (end.offsetY === null || end.offsetY === undefined)) {
+                end.offsetY = end.y - shape.y;
+            }
+            end.y = null;
+        }
+    }
+
+    isSelfLoop() {
+        return !!this.sourceShape && this.sourceShape === this.targetShape;
+    }
+
+    /**
+     * Point where an end of the connection meets its shape
+     * @param {Shape} shape - Attached shape
+     * @param {Object} end - this.source or this.target
+     * @param {Point} towards - Point the line heads to (used for auto anchors)
+     * @returns {Point}
+     */
+    getEndpointOn(shape, end, towards) {
+        if (end.offsetY !== null && end.offsetY !== undefined) {
+            const y = shape.y + end.offsetY;
+            if (typeof shape.getLifelineConnectionPoint === 'function') {
+                return toPoint(shape.getLifelineConnectionPoint(y));
+            }
+            if (typeof shape.getConnectionPointAtY === 'function') {
+                const side = towards && towards.x < shape.x + shape.width / 2 ? 'left' : 'right';
+                return toPoint(shape.getConnectionPointAtY(y, side));
+            }
+        }
+
+        if (end.anchor && end.anchor !== 'auto') {
+            const p = shape.getConnectionPoints()[end.anchor];
+            if (p) return toPoint(p);
+        }
+
+        return toPoint(shape.getNearestConnectionPoint(toPoint(towards || shape.getBounds().center)).point);
+    }
+
+    /**
      * Get the start point of the connection
      * @returns {Point}
      */
     getStartPoint() {
         if (!this.sourceShape) return new Point(0, 0);
-
-        // For sequence diagrams: if a specific Y is set, use lifeline connection
-        if (this.source.y !== null && typeof this.sourceShape.getLifelineConnectionPoint === 'function') {
-            return new Point(
-                this.sourceShape.getLifelineConnectionPoint(this.source.y).x,
-                this.source.y
-            );
-        }
-
-        if (this.source.anchor === 'auto') {
-            // Find nearest point to target
-            const targetCenter = this.targetShape
-                ? this.targetShape.getBounds().center
-                : (this.waypoints.length > 0 ? this.waypoints[0] : new Point(0, 0));
-            return this.sourceShape.getNearestConnectionPoint(targetCenter).point;
-        }
-
-        return this.sourceShape.getConnectionPoints()[this.source.anchor];
+        const towards = this.waypoints[0] || (this.targetShape ? this.targetShape.getBounds().center : null);
+        return this.getEndpointOn(this.sourceShape, this.source, towards);
     }
 
     /**
@@ -114,34 +166,87 @@ export class Connection {
      */
     getEndPoint() {
         if (!this.targetShape) return new Point(0, 0);
-
-        // For sequence diagrams: if a specific Y is set, use lifeline connection
-        if (this.target.y !== null && typeof this.targetShape.getLifelineConnectionPoint === 'function') {
-            return new Point(
-                this.targetShape.getLifelineConnectionPoint(this.target.y).x,
-                this.target.y
-            );
-        }
-
-        if (this.target.anchor === 'auto') {
-            // Find nearest point to source
-            const sourceCenter = this.sourceShape
-                ? this.sourceShape.getBounds().center
-                : (this.waypoints.length > 0 ? this.waypoints[this.waypoints.length - 1] : new Point(0, 0));
-            return this.targetShape.getNearestConnectionPoint(sourceCenter).point;
-        }
-
-        return this.targetShape.getConnectionPoints()[this.target.anchor];
+        const towards = this.waypoints[this.waypoints.length - 1] ||
+            (this.sourceShape ? this.sourceShape.getBounds().center : null);
+        return this.getEndpointOn(this.targetShape, this.target, towards);
     }
 
     /**
-     * Get all points of the connection path
+     * Loop drawn when a shape connects to itself
+     * @returns {Point[]}
+     */
+    getSelfLoopPath() {
+        const shape = this.sourceShape;
+        if (this.source.offsetY !== null && this.source.offsetY !== undefined) {
+            // Sequence self-call: out to the right of the lifeline and back down
+            const start = this.getEndpointOn(shape, this.source, new Point(shape.x + shape.width, 0));
+            const out = 40;
+            const drop = 30;
+            return [
+                start,
+                new Point(start.x + out, start.y),
+                new Point(start.x + out, start.y + drop),
+                new Point(start.x, start.y + drop)
+            ];
+        }
+        const b = shape.getBounds();
+        const inset = Math.min(20, b.width / 3, b.height / 3);
+        const reach = 30;
+        return [
+            new Point(b.right - inset, b.top),
+            new Point(b.right - inset, b.top - reach),
+            new Point(b.right + reach, b.top - reach),
+            new Point(b.right + reach, b.top + inset),
+            new Point(b.right, b.top + inset)
+        ];
+    }
+
+    /**
+     * Points before routing is applied: ends plus user waypoints
+     * @returns {Point[]}
+     */
+    getBasePath() {
+        if (!this.sourceShape || !this.targetShape) return [];
+        if (this.isSelfLoop() && this.waypoints.length === 0) {
+            return this.getSelfLoopPath();
+        }
+        return [this.getStartPoint(), ...this.waypoints, this.getEndPoint()];
+    }
+
+    /**
+     * All points of the rendered connection path
      * @returns {Point[]}
      */
     getPath() {
-        const start = this.getStartPoint();
-        const end = this.getEndPoint();
-        return [start, ...this.waypoints, end];
+        const base = this.getBasePath();
+        if (this.style.routing !== 'orthogonal' || base.length < 2 || this.isSelfLoop()) {
+            return base;
+        }
+        return Connection.orthogonalize(base);
+    }
+
+    /**
+     * Turn a polyline into horizontal/vertical segments with elbow bends
+     * @param {Point[]} points
+     * @returns {Point[]}
+     */
+    static orthogonalize(points) {
+        const out = [points[0]];
+        for (let i = 0; i < points.length - 1; i++) {
+            const a = points[i];
+            const b = points[i + 1];
+            if (a.x !== b.x && a.y !== b.y) {
+                if (Math.abs(b.x - a.x) >= Math.abs(b.y - a.y)) {
+                    const mx = (a.x + b.x) / 2;
+                    out.push(new Point(mx, a.y), new Point(mx, b.y));
+                } else {
+                    const my = (a.y + b.y) / 2;
+                    out.push(new Point(a.x, my), new Point(b.x, my));
+                }
+            }
+            out.push(b);
+        }
+        return out;
     }
 
     /**
@@ -152,21 +257,8 @@ export class Connection {
         this.selected = selected;
         if (this.element) {
             this.element.classList.toggle('connector--selected', selected);
-
-            // Show/hide endpoint handles and waypoint handles
-            const endpoints = this.element.querySelectorAll('.connector__endpoint');
-            const waypoints = this.element.querySelectorAll('.connector__waypoint');
-            const addWaypoint = this.element.querySelector('.connector__add-waypoint');
-
-            endpoints.forEach(ep => {
-                ep.style.display = selected ? 'block' : 'none';
-            });
-            waypoints.forEach(wp => {
-                wp.style.display = selected ? 'block' : 'none';
-            });
-            if (addWaypoint) {
-                addWaypoint.style.display = selected ? 'block' : 'none';
-            }
+            const handles = this.element.querySelector('.connector__handles');
+            if (handles) handles.style.display = selected ? '' : 'none';
         }
     }
 
@@ -182,136 +274,83 @@ export class Connection {
     }
 
     /**
+     * Update style (line style, arrows, routing, colour)
+     * @param {Object} style - Style properties to update
+     */
+    setStyle(style) {
+        Object.assign(this.style, style);
+        this.updateElement();
+        this.eventBus.emit(Events.CONNECTION_UPDATED, { connection: this, property: 'style' });
+    }
+
+    /**
+     * Replace all waypoints (used by commands)
+     * @param {Point[]} waypoints
+     */
+    setWaypoints(waypoints) {
+        this.waypoints = waypoints.map(toPoint);
+        this.updateElement();
+        this.eventBus.emit(Events.CONNECTION_UPDATED, { connection: this, property: 'waypoints' });
+    }
+
+    /**
      * Render the connection to SVG
      * @param {SVGElement} container - Parent SVG container
      * @returns {SVGElement} The connection element
      */
     render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', `connector connector-${this.type}`);
-        this.element.setAttribute('data-id', this.id);
+        this.element = svgEl('g', {
+            class: `connector connector-${this.type}`,
+            'data-id': this.id
+        });
 
-        // Create the line path
-        const path = this.getPath();
-        const pathData = this.buildPathData(path);
-
-        // Invisible hit area for easier clicking
-        const hitArea = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        hitArea.setAttribute('class', 'connector__hitarea');
-        hitArea.setAttribute('d', pathData);
-        hitArea.setAttribute('fill', 'none');
-        hitArea.setAttribute('stroke', 'transparent');
-        hitArea.setAttribute('stroke-width', '12');
-        this.element.appendChild(hitArea);
+        // Invisible wide hit area for easier clicking
+        this.element.appendChild(svgEl('path', {
+            class: 'connector__hitarea',
+            fill: 'none',
+            stroke: 'transparent',
+            'stroke-width': '12'
+        }));
 
         // Visible line
-        const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        line.setAttribute('class', 'connector__line');
-        line.setAttribute('d', pathData);
-        line.setAttribute('fill', 'none');
-        line.setAttribute('stroke', this.style.stroke);
-        line.setAttribute('stroke-width', this.style.strokeWidth);
+        this.element.appendChild(svgEl('path', { class: 'connector__line', fill: 'none' }));
 
-        // Line style
-        if (this.style.lineStyle === 'dashed') {
-            line.setAttribute('stroke-dasharray', '8 4');
-        } else if (this.style.lineStyle === 'dotted') {
-            line.setAttribute('stroke-dasharray', '3 3');
-        }
-
-        // Arrow markers
-        if (this.style.targetArrow !== 'none') {
-            line.setAttribute('marker-end', `url(#arrow-${this.style.targetArrow})`);
-        }
-        if (this.style.sourceArrow !== 'none') {
-            line.setAttribute('marker-start', `url(#arrow-${this.style.sourceArrow})`);
-        }
-
-        this.element.appendChild(line);
-
-        // Add label if exists
-        if (this.properties.label) {
-            this.renderLabel(this.element, path);
-        }
-
-        // Add endpoint handles for manipulation (visible when selected)
-        this.renderEndpointHandles(path);
+        this.element.appendChild(svgEl('g', { class: 'connector__labels' }));
+        this.element.appendChild(svgEl('g', { class: 'connector__handles' }));
 
         container.appendChild(this.element);
+        this.updateElement();
+        this.setSelected(this.selected);
         return this.element;
     }
 
     /**
-     * Render endpoint handles for dragging
+     * Apply stroke, dash pattern and arrow markers to the visible line
+     * @param {SVGPathElement} line
      */
-    renderEndpointHandles(path) {
-        if (path.length < 2) return;
+    applyLineStyle(line) {
+        // The stylesheet strokes lines with var(--shape-stroke); pass our colour down
+        this.element?.style.setProperty('--shape-stroke', this.style.stroke);
+        line.setAttribute('stroke', this.style.stroke);
+        line.setAttribute('stroke-width', this.style.strokeWidth);
 
-        const start = path[0];
-        const end = path[path.length - 1];
-
-        // Source endpoint handle
-        const sourceHandle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        sourceHandle.setAttribute('class', 'connector__endpoint connector__endpoint--source');
-        sourceHandle.setAttribute('cx', start.x);
-        sourceHandle.setAttribute('cy', start.y);
-        sourceHandle.setAttribute('r', '6');
-        sourceHandle.setAttribute('fill', '#fff');
-        sourceHandle.setAttribute('stroke', '#0066FF');
-        sourceHandle.setAttribute('stroke-width', '2');
-        sourceHandle.style.display = 'none';
-        sourceHandle.style.cursor = 'move';
-        sourceHandle.style.pointerEvents = 'all';
-        this.element.appendChild(sourceHandle);
-
-        // Target endpoint handle
-        const targetHandle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        targetHandle.setAttribute('class', 'connector__endpoint connector__endpoint--target');
-        targetHandle.setAttribute('cx', end.x);
-        targetHandle.setAttribute('cy', end.y);
-        targetHandle.setAttribute('r', '6');
-        targetHandle.setAttribute('fill', '#fff');
-        targetHandle.setAttribute('stroke', '#0066FF');
-        targetHandle.setAttribute('stroke-width', '2');
-        targetHandle.style.display = 'none';
-        targetHandle.style.cursor = 'move';
-        targetHandle.style.pointerEvents = 'all';
-        this.element.appendChild(targetHandle);
-
-        // Render waypoint handles
-        for (let i = 0; i < this.waypoints.length; i++) {
-            const wp = this.waypoints[i];
-            const wpHandle = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-            wpHandle.setAttribute('class', 'connector__waypoint');
-            wpHandle.setAttribute('x', wp.x - 4);
-            wpHandle.setAttribute('y', wp.y - 4);
-            wpHandle.setAttribute('width', '8');
-            wpHandle.setAttribute('height', '8');
-            wpHandle.setAttribute('fill', '#0066FF');
-            wpHandle.setAttribute('data-waypoint-index', i);
-            wpHandle.style.display = 'none';
-            wpHandle.style.cursor = 'move';
-            wpHandle.style.pointerEvents = 'all';
-            this.element.appendChild(wpHandle);
+        if (this.style.lineStyle === 'dashed') {
+            line.setAttribute('stroke-dasharray', '8 4');
+        } else if (this.style.lineStyle === 'dotted') {
+            line.setAttribute('stroke-dasharray', '3 3');
+        } else {
+            line.removeAttribute('stroke-dasharray');
         }
 
-        // Middle segment handle for creating new waypoints
-        if (path.length >= 2) {
-            const midX = (start.x + end.x) / 2;
-            const midY = (start.y + end.y) / 2;
-
-            const addWaypointHandle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-            addWaypointHandle.setAttribute('class', 'connector__add-waypoint');
-            addWaypointHandle.setAttribute('cx', midX);
-            addWaypointHandle.setAttribute('cy', midY);
-            addWaypointHandle.setAttribute('r', '5');
-            addWaypointHandle.setAttribute('fill', '#10B981');
-            addWaypointHandle.setAttribute('stroke', '#fff');
-            addWaypointHandle.setAttribute('stroke-width', '1');
-            addWaypointHandle.style.display = 'none';
-            addWaypointHandle.style.cursor = 'crosshair';
-            addWaypointHandle.style.pointerEvents = 'all';
-            this.element.appendChild(addWaypointHandle);
+        if (this.style.targetArrow && this.style.targetArrow !== 'none') {
+            line.setAttribute('marker-end', `url(#arrow-${this.style.targetArrow})`);
+        } else {
+            line.removeAttribute('marker-end');
+        }
+        if (this.style.sourceArrow && this.style.sourceArrow !== 'none') {
+            line.setAttribute('marker-start', `url(#arrow-${this.style.sourceArrow})`);
+        } else {
+            line.removeAttribute('marker-start');
         }
     }
 
@@ -331,38 +370,146 @@ export class Connection {
     }
 
     /**
-     * Render the label
-     * @param {SVGElement} container - Parent element
-     * @param {Point[]} path - Connection path
+     * Text shown at the middle of the line
+     * @returns {string}
      */
-    renderLabel(container, path) {
+    getLabelText() {
+        const { label, sequenceNumber } = this.properties;
+        if (sequenceNumber && label) return `${sequenceNumber}: ${label}`;
+        return label || (sequenceNumber ? String(sequenceNumber) : '');
+    }
+
+    /**
+     * Midpoint of the path measured along its length
+     * @param {Point[]} path
+     * @returns {{point: Point, horizontal: boolean}}
+     */
+    static midpointOf(path) {
+        const lengths = [];
+        let total = 0;
+        for (let i = 0; i < path.length - 1; i++) {
+            const len = path[i].distanceTo(path[i + 1]);
+            lengths.push(len);
+            total += len;
+        }
+        let remaining = total / 2;
+        for (let i = 0; i < lengths.length; i++) {
+            if (remaining <= lengths[i] || i === lengths.length - 1) {
+                const t = lengths[i] === 0 ? 0 : remaining / lengths[i];
+                const a = path[i];
+                const b = path[i + 1];
+                return {
+                    point: new Point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t),
+                    horizontal: Math.abs(b.x - a.x) >= Math.abs(b.y - a.y)
+                };
+            }
+            remaining -= lengths[i];
+        }
+        return { point: path[0], horizontal: true };
+    }
+
+    /**
+     * Draw a text label with a white backing rectangle
+     */
+    drawLabel(group, text, x, y, className, anchor = 'middle') {
+        const bg = svgEl('rect', { class: 'connector__label-bg', rx: '3' });
+        group.appendChild(bg);
+        const label = svgEl('text', {
+            class: className,
+            x, y,
+            'text-anchor': anchor,
+            'dominant-baseline': 'middle'
+        });
+        label.textContent = text;
+        group.appendChild(label);
+
+        let width = text.length * 7;
+        try {
+            if (label.isConnected) width = label.getComputedTextLength() || width;
+        } catch (e) { /* not rendered yet */ }
+        const left = anchor === 'middle' ? x - width / 2 : (anchor === 'end' ? x - width : x);
+        bg.setAttribute('x', left - 4);
+        bg.setAttribute('y', y - 9);
+        bg.setAttribute('width', width + 8);
+        bg.setAttribute('height', 18);
+    }
+
+    /**
+     * Render all labels (middle label and end labels such as multiplicities)
+     * @param {SVGGElement} group
+     * @param {Point[]} path
+     */
+    renderLabels(group, path) {
+        while (group.firstChild) group.removeChild(group.firstChild);
         if (path.length < 2) return;
 
-        // Position label at midpoint
-        const midIndex = Math.floor(path.length / 2);
-        const p1 = path[midIndex - 1] || path[0];
-        const p2 = path[midIndex] || path[1];
-        const midX = (p1.x + p2.x) / 2;
-        const midY = (p1.y + p2.y) / 2;
+        const text = this.getLabelText();
+        if (text) {
+            const { point, horizontal } = Connection.midpointOf(path);
+            // Messages and horizontal lines read better with the label above the line
+            const dy = horizontal ? -12 : 0;
+            const dx = horizontal ? 0 : 8;
+            this.drawLabel(group, text, point.x + dx, point.y + dy, 'connector__label', horizontal ? 'middle' : 'start');
+        }
 
-        // Background for readability
-        const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        bg.setAttribute('class', 'connector__label-bg');
-        bg.setAttribute('x', midX - 30);
-        bg.setAttribute('y', midY - 10);
-        bg.setAttribute('width', 60);
-        bg.setAttribute('height', 20);
-        bg.setAttribute('rx', '3');
-        container.appendChild(bg);
+        const endLabel = (value, from, to, cls) => {
+            if (!value) return;
+            const len = from.distanceTo(to) || 1;
+            const ux = (to.x - from.x) / len;
+            const uy = (to.y - from.y) / len;
+            // 16px along the line, 12px to its side
+            const x = from.x + ux * 16 - uy * 12;
+            const y = from.y + uy * 16 + ux * 12;
+            this.drawLabel(group, value, x, y, `connector__label connector__label--end ${cls}`);
+        };
+        endLabel(this.properties.sourceLabel, path[0], path[1], 'connector__label--source');
+        endLabel(this.properties.targetLabel, path[path.length - 1], path[path.length - 2], 'connector__label--target');
+    }
 
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('class', 'connector__label');
-        text.setAttribute('x', midX);
-        text.setAttribute('y', midY);
-        text.setAttribute('text-anchor', 'middle');
-        text.setAttribute('dominant-baseline', 'middle');
-        text.textContent = this.properties.label;
-        container.appendChild(text);
+    /**
+     * Render selection handles: endpoints, waypoints and "add bend" points
+     * @param {SVGGElement} group
+     */
+    renderHandles(group) {
+        while (group.firstChild) group.removeChild(group.firstChild);
+        group.style.display = this.selected ? '' : 'none';
+
+        const base = this.getBasePath();
+        if (base.length < 2) return;
+        const start = base[0];
+        const end = base[base.length - 1];
+
+        group.appendChild(svgEl('circle', {
+            class: 'connector__endpoint connector__endpoint--source',
+            cx: start.x, cy: start.y, r: 6
+        }));
+        group.appendChild(svgEl('circle', {
+            class: 'connector__endpoint connector__endpoint--target',
+            cx: end.x, cy: end.y, r: 6
+        }));
+
+        if (this.isSelfLoop() && this.waypoints.length === 0) return;
+
+        // One "add bend" handle in the middle of every base segment
+        for (let i = 0; i < base.length - 1; i++) {
+            const a = base[i];
+            const b = base[i + 1];
+            group.appendChild(svgEl('circle', {
+                class: 'connector__add-waypoint',
+                cx: (a.x + b.x) / 2,
+                cy: (a.y + b.y) / 2,
+                r: 5,
+                'data-insert-index': i
+            }));
+        }
+
+        this.waypoints.forEach((wp, i) => {
+            group.appendChild(svgEl('rect', {
+                class: 'connector__waypoint',
+                x: wp.x - 5, y: wp.y - 5, width: 10, height: 10,
+                'data-waypoint-index': i
+            }));
+        });
     }
 
     /**
@@ -374,97 +521,32 @@ export class Connection {
         const path = this.getPath();
         const pathData = this.buildPathData(path);
 
-        // Update hit area
         const hitArea = this.element.querySelector('.connector__hitarea');
-        if (hitArea) {
-            hitArea.setAttribute('d', pathData);
-        }
+        if (hitArea) hitArea.setAttribute('d', pathData);
 
-        // Update visible line
         const line = this.element.querySelector('.connector__line');
         if (line) {
             line.setAttribute('d', pathData);
-            line.setAttribute('stroke', this.style.stroke);
+            this.applyLineStyle(line);
         }
 
-        // Update endpoint handles
-        if (path.length >= 2) {
-            const sourceHandle = this.element.querySelector('.connector__endpoint--source');
-            const targetHandle = this.element.querySelector('.connector__endpoint--target');
+        const labels = this.element.querySelector('.connector__labels');
+        if (labels) this.renderLabels(labels, path);
 
-            if (sourceHandle) {
-                sourceHandle.setAttribute('cx', path[0].x);
-                sourceHandle.setAttribute('cy', path[0].y);
-            }
-            if (targetHandle) {
-                targetHandle.setAttribute('cx', path[path.length - 1].x);
-                targetHandle.setAttribute('cy', path[path.length - 1].y);
-            }
-
-            // Update add-waypoint handle position (at midpoint of connection)
-            const addWaypointHandle = this.element.querySelector('.connector__add-waypoint');
-            if (addWaypointHandle) {
-                // Calculate midpoint along the path
-                const midIdx = Math.floor(path.length / 2);
-                let midX, midY;
-                if (path.length === 2) {
-                    midX = (path[0].x + path[1].x) / 2;
-                    midY = (path[0].y + path[1].y) / 2;
-                } else {
-                    midX = path[midIdx].x;
-                    midY = path[midIdx].y;
-                }
-                addWaypointHandle.setAttribute('cx', midX);
-                addWaypointHandle.setAttribute('cy', midY);
-            }
-        }
-
-        // Update waypoint handles - remove old ones and re-add if count changed
-        const existingWaypoints = this.element.querySelectorAll('.connector__waypoint');
-        if (existingWaypoints.length !== this.waypoints.length) {
-            // Remove existing waypoint handles
-            existingWaypoints.forEach(wp => wp.remove());
-            
-            // Re-render waypoint handles
-            const isSelected = this.selected;
-            for (let i = 0; i < this.waypoints.length; i++) {
-                const wp = this.waypoints[i];
-                const wpHandle = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                wpHandle.setAttribute('class', 'connector__waypoint');
-                wpHandle.setAttribute('x', wp.x - 4);
-                wpHandle.setAttribute('y', wp.y - 4);
-                wpHandle.setAttribute('width', '8');
-                wpHandle.setAttribute('height', '8');
-                wpHandle.setAttribute('fill', '#0066FF');
-                wpHandle.setAttribute('data-waypoint-index', i);
-                wpHandle.style.display = isSelected ? 'block' : 'none';
-                wpHandle.style.cursor = 'move';
-                wpHandle.style.pointerEvents = 'all';
-                this.element.appendChild(wpHandle);
-            }
-        } else {
-            // Just update positions
-            existingWaypoints.forEach((wpHandle, i) => {
-                if (i < this.waypoints.length) {
-                    const wp = this.waypoints[i];
-                    wpHandle.setAttribute('x', wp.x - 4);
-                    wpHandle.setAttribute('y', wp.y - 4);
-                    wpHandle.setAttribute('data-waypoint-index', i);
-                }
-            });
-        }
+        const handles = this.element.querySelector('.connector__handles');
+        if (handles) this.renderHandles(handles);
     }
 
     /**
      * Add a waypoint at the given position
      * @param {Point} point - Position for new waypoint
-     * @param {number} index - Index to insert at (default: middle)
+     * @param {number} index - Index to insert at (default: end)
      */
     addWaypoint(point, index = -1) {
         if (index < 0 || index > this.waypoints.length) {
             index = this.waypoints.length;
         }
-        this.waypoints.splice(index, 0, point);
+        this.waypoints.splice(index, 0, toPoint(point));
         this.updateElement();
     }
 
@@ -475,7 +557,7 @@ export class Connection {
      */
     moveWaypoint(index, point) {
         if (index >= 0 && index < this.waypoints.length) {
-            this.waypoints[index] = point;
+            this.waypoints[index] = toPoint(point);
             this.updateElement();
         }
     }
@@ -517,6 +599,20 @@ export class Connection {
     }
 
     /**
+     * Bounding box of the drawn path
+     * @returns {{x:number,y:number,width:number,height:number}|null}
+     */
+    getPathBounds() {
+        const path = this.getPath();
+        if (path.length === 0) return null;
+        const xs = path.map(p => p.x);
+        const ys = path.map(p => p.y);
+        const x = Math.min(...xs);
+        const y = Math.min(...ys);
+        return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
+    }
+
+    /**
      * Calculate distance from point to line segment
      * @param {Point} point - Point
      * @param {Point} lineStart - Line start
@@ -531,7 +627,7 @@ export class Connection {
 
         const dot = A * C + B * D;
         const lenSq = C * C + D * D;
-        let param = lenSq !== 0 ? dot / lenSq : -1;
+        const param = lenSq !== 0 ? dot / lenSq : -1;
 
         let xx, yy;
 
@@ -560,10 +656,10 @@ export class Connection {
             id: this.id,
             type: this.type,
             diagramType: this.diagramType,
-            source: { ...this.source },
-            target: { ...this.target },
+            source: { shapeId: this.source.shapeId, anchor: this.source.anchor, offsetY: this.source.offsetY },
+            target: { shapeId: this.target.shapeId, anchor: this.target.anchor, offsetY: this.target.offsetY },
             waypoints: this.waypoints.map(p => ({ x: p.x, y: p.y })),
-            properties: { ...this.properties },
+            properties: structuredClone(this.properties),
             style: { ...this.style }
         };
     }
@@ -571,11 +667,28 @@ export class Connection {
     /**
      * Create connection from JSON
      * @param {Object} data - JSON data
+     * @param {Object} [overrides] - e.g. new id / remapped shape ids when pasting
      * @returns {Connection}
      */
-    static fromJSON(data) {
-        const conn = new Connection(data);
-        conn.waypoints = (data.waypoints || []).map(p => new Point(p.x, p.y));
-        return conn;
+    static fromJSON(data, overrides = {}) {
+        const source = data.source || {};
+        const target = data.target || {};
+        return new Connection({
+            id: data.id,
+            type: data.type,
+            diagramType: data.diagramType,
+            sourceId: source.shapeId,
+            sourceAnchor: source.anchor,
+            sourceOffsetY: source.offsetY,
+            sourceY: source.y,
+            targetId: target.shapeId,
+            targetAnchor: target.anchor,
+            targetOffsetY: target.offsetY,
+            targetY: target.y,
+            waypoints: data.waypoints || [],
+            properties: structuredClone(data.properties || {}),
+            style: { ...(data.style || {}) },
+            ...overrides
+        });
     }
 }

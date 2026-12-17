@@ -570,10 +570,10 @@ export class StatePlugin extends DiagramPlugin {
 }
 
 // Register shapes
-ShapeFactory.register('initial', InitialState, { width: 30, height: 30 });
-ShapeFactory.register('final', FinalState, { width: 30, height: 30 });
-ShapeFactory.register('state', StateShape, { width: 120, height: 60 });
-ShapeFactory.register('composite', CompositeState, { width: 200, height: 150 });
-ShapeFactory.register('choice', ChoiceState, { width: 40, height: 40 });
-ShapeFactory.register('forkjoin', ForkJoinBar, { width: 8, height: 80 });
-ShapeFactory.register('history', HistoryState, { width: 30, height: 30 });
+ShapeFactory.register('initial', InitialState, { width: 30, height: 30 }, 'state');
+ShapeFactory.register('final', FinalState, { width: 30, height: 30 }, 'state');
+ShapeFactory.register('state', StateShape, { width: 120, height: 60 }, 'state');
+ShapeFactory.register('composite', CompositeState, { width: 200, height: 150 }, 'state');
+ShapeFactory.register('choice', ChoiceState, { width: 40, height: 40 }, 'state');
+ShapeFactory.register('forkjoin', ForkJoinBar, { width: 8, height: 80 }, 'state');
+ShapeFactory.register('history', HistoryState, { width: 30, height: 30 }, 'state');

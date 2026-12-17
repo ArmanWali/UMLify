@@ -133,7 +133,15 @@ export const Events = {
     COMMAND_REDONE: 'command:redone',
     HISTORY_CHANGED: 'history:changed',
     
+    // Tool requests (anything that wants the toolbar to switch tools)
+    TOOL_REQUESTED: 'tool:requested',
+
     // UI events
     PROPERTIES_UPDATED: 'properties:updated',
-    STATUS_UPDATED: 'status:updated'
+    STATUS_UPDATED: 'status:updated',
+    NOTIFY: 'ui:notify',
+    CONTEXT_MENU: 'ui:contextMenu',
+
+    // Application actions (keyboard shortcuts, menus) handled by the app
+    APP_ACTION: 'app:action'
 };

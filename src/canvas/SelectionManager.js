@@ -10,6 +10,35 @@ export class SelectionManager {
         this.selectedShapes = new Set();
         this.selectedConnections = new Set();
         this.eventBus = EventBus.getInstance();
+
+        // Deleted elements (including via undo) must leave the selection
+        this.eventBus.on(Events.SHAPE_REMOVED, ({ shape }) => {
+            if (this.selectedShapes.delete(shape)) {
+                shape.setSelected(false);
+                this.emitSelectionChanged();
+            }
+        });
+        this.eventBus.on(Events.CONNECTION_REMOVED, ({ connection }) => {
+            if (this.selectedConnections.delete(connection)) {
+                connection.setSelected(false);
+                this.emitSelectionChanged();
+            }
+        });
+    }
+
+    /**
+     * Replace the selection with the given shapes and connections
+     * @param {Shape[]} shapes
+     * @param {Connection[]} connections
+     */
+    select(shapes = [], connections = []) {
+        this.selectedShapes.forEach(shape => shape.setSelected(false));
+        this.selectedConnections.forEach(conn => conn.setSelected(false));
+        this.selectedShapes = new Set(shapes);
+        this.selectedConnections = new Set(connections);
+        shapes.forEach(shape => shape.setSelected(true));
+        connections.forEach(conn => conn.setSelected(true));
+        this.emitSelectionChanged();
     }
 
     /**
@@ -19,7 +48,11 @@ export class SelectionManager {
      */
     selectShape(shape, addToSelection = false) {
         if (!addToSelection) {
-            this.clearSelection();
+            // Clear without emitting an intermediate "nothing selected" event
+            this.selectedShapes.forEach(s => s.setSelected(false));
+            this.selectedConnections.forEach(conn => conn.setSelected(false));
+            this.selectedShapes.clear();
+            this.selectedConnections.clear();
         }
 
         shape.setSelected(true);
@@ -36,7 +69,10 @@ export class SelectionManager {
      */
     selectConnection(connection, addToSelection = false) {
         if (!addToSelection) {
-            this.clearSelection();
+            this.selectedShapes.forEach(shape => shape.setSelected(false));
+            this.selectedConnections.forEach(conn => conn.setSelected(false));
+            this.selectedShapes.clear();
+            this.selectedConnections.clear();
         }
 
         connection.setSelected(true);

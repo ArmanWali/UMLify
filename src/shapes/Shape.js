@@ -78,6 +78,7 @@ export class Shape {
         this.width = Math.max(width, this.minWidth);
         this.height = Math.max(height, this.minHeight);
         this.updateElement();
+        this.syncLifelineHitArea();
         this.eventBus.emit(Events.SHAPE_UPDATED, { shape: this, property: 'size' });
     }
 
@@ -95,6 +96,7 @@ export class Shape {
         this.width = Math.max(width, this.minWidth);
         this.height = Math.max(height, this.minHeight);
         this.updateElement();
+        this.syncLifelineHitArea();
         this.eventBus.emit(Events.SHAPE_UPDATED, { shape: this, property: 'bounds' });
     }
 
@@ -172,7 +174,9 @@ export class Shape {
      */
     setProperty(key, value) {
         this.properties[key] = value;
-        this.updateElement();
+        // Many shapes draw properties (stereotypes, compartments, operators...)
+        // only in render(), so rebuild the element rather than patching it.
+        this.rerender();
         this.eventBus.emit(Events.SHAPE_UPDATED, { shape: this, property: key, value });
     }
 
@@ -182,7 +186,68 @@ export class Shape {
      */
     setStyle(style) {
         Object.assign(this.style, style);
-        this.updateElement();
+        this.rerender();
+        this.eventBus.emit(Events.SHAPE_UPDATED, { shape: this, property: 'style' });
+    }
+
+    /**
+     * Rebuild the SVG element in place, keeping its position in the layer
+     * (and therefore its z-order) and its selection state.
+     */
+    rerender() {
+        if (!this.element || !this.element.parentNode) {
+            this.updateElement();
+            return;
+        }
+        const parent = this.element.parentNode;
+        const next = this.element.nextSibling;
+        parent.removeChild(this.element);
+
+        const scratch = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        this.render(scratch);
+        parent.insertBefore(this.element, next);
+        this.applyElementState();
+    }
+
+    /**
+     * Render into a layer and apply colours / selection state.
+     * Use this instead of calling render() directly.
+     * @param {SVGElement} container
+     * @returns {SVGElement}
+     */
+    mount(container) {
+        this.render(container);
+        this.applyElementState();
+        return this.element;
+    }
+
+    /**
+     * The stylesheet colours shapes through --shape-fill / --shape-stroke,
+     * which beats SVG presentation attributes, so the shape's own colours are
+     * passed down as CSS variables on its group element.
+     */
+    applyElementState() {
+        if (!this.element) return;
+        this.element.style.setProperty('--shape-fill', this.style.fill);
+        this.element.style.setProperty('--shape-stroke', this.style.stroke);
+        this.element.classList.toggle('shape--selected', this.selected);
+        this.syncLifelineHitArea();
+    }
+
+    /**
+     * Sequence lifelines are thin dashed lines that are hard to click.
+     * Keep a wide transparent line under each one to catch clicks.
+     */
+    syncLifelineHitArea() {
+        const lifeline = this.element?.querySelector('.lifeline');
+        if (!lifeline) return;
+        let hit = this.element.querySelector('.lifeline-hit');
+        if (!hit) {
+            hit = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+            hit.setAttribute('class', 'lifeline-hit');
+            lifeline.parentNode.insertBefore(hit, lifeline);
+        }
+        ['x1', 'y1', 'x2', 'y2'].forEach(a => hit.setAttribute(a, lifeline.getAttribute(a)));
     }
 
     /**
@@ -320,13 +385,30 @@ export class Shape {
             y: this.y,
             width: this.width,
             height: this.height,
-            properties: { ...this.properties },
-            style: { ...this.style }
+            properties: structuredClone(this.properties),
+            style: { ...this.style },
+            extra: this.getExtraState()
         };
     }
 
     /**
-     * Create shape from JSON
+     * Subclass-specific state kept outside `properties`
+     * (for example a sequence lifeline's length). Only plain values are kept.
+     * @returns {Object}
+     */
+    getExtraState() {
+        const extra = {};
+        for (const [key, value] of Object.entries(this)) {
+            if (Shape.BASE_KEYS.has(key)) continue;
+            if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) {
+                extra[key] = value;
+            }
+        }
+        return extra;
+    }
+
+    /**
+     * Create shape from JSON. Prefer ShapeFactory.fromJSON, which picks the right subclass.
      * @param {Object} data - JSON data
      * @returns {Shape}
      */
@@ -334,3 +416,9 @@ export class Shape {
         return new Shape(data);
     }
 }
+
+/** Fields owned by the base class; everything else plain-valued is "extra" state. */
+Shape.BASE_KEYS = new Set([
+    'id', 'type', 'diagramType', 'x', 'y', 'width', 'height', 'properties', 'style',
+    'selected', 'hovered', 'editing', 'minWidth', 'minHeight', 'resizable', 'element', 'eventBus'
+]);

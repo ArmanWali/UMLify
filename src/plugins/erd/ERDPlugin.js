@@ -399,7 +399,7 @@ export class ERDPlugin extends DiagramPlugin {
 }
 
 // Register shapes
-ShapeFactory.register('entity', EntityShape, { width: 150, height: 120 });
-ShapeFactory.register('weakEntity', WeakEntity, { width: 150, height: 120 });
-ShapeFactory.register('attribute', AttributeShape, { width: 100, height: 40 });
-ShapeFactory.register('relationship', RelationshipShape, { width: 80, height: 60 });
+ShapeFactory.register('entity', EntityShape, { width: 150, height: 120 }, 'erd');
+ShapeFactory.register('weakEntity', WeakEntity, { width: 150, height: 120 }, 'erd');
+ShapeFactory.register('attribute', AttributeShape, { width: 100, height: 40 }, 'erd');
+ShapeFactory.register('relationship', RelationshipShape, { width: 80, height: 60 }, 'erd');

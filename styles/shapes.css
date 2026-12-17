@@ -168,6 +168,14 @@
 }
 
 /* Lifeline */
+/* Invisible, wide click target along each lifeline (see Shape#syncLifelineHitArea) */
+.lifeline-hit {
+    stroke: transparent;
+    stroke-width: 14px;
+    pointer-events: stroke;
+    cursor: crosshair;
+}
+
 .lifeline {
     stroke: var(--shape-stroke);
     stroke-width: 1px;
@@ -458,7 +466,39 @@
     font-family: var(--font-family);
     font-size: var(--font-size-xs);
     fill: var(--color-text-primary);
-    text-anchor: middle;
+    pointer-events: none;
+}
+
+.connector__label-bg {
+    pointer-events: none;
+}
+
+/* Bend-point editing handles (visible when the connector is selected) */
+.connector__waypoint {
+    fill: var(--color-accent);
+    stroke: #ffffff;
+    stroke-width: 1px;
+    cursor: move;
+}
+
+.connector__add-waypoint {
+    fill: #10B981;
+    stroke: #ffffff;
+    stroke-width: 1px;
+    opacity: 0.85;
+    cursor: copy;
+}
+
+.connector__add-waypoint:hover {
+    opacity: 1;
+}
+
+/* Marquee (rubber-band) selection */
+.marquee {
+    fill: rgba(0, 102, 255, 0.08);
+    stroke: var(--color-accent);
+    stroke-width: 1px;
+    stroke-dasharray: 4 3;
     pointer-events: none;
 }
 

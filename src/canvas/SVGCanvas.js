@@ -30,6 +30,9 @@ export class SVGCanvas {
         this.isPanning = false;
         this.panStart = null;
         this.lastMousePosition = new Point(0, 0);
+        this.currentTool = 'select';
+        this.spaceHeld = false;
+        this.cursor = 'select';
 
         this.eventBus = EventBus.getInstance();
 
@@ -43,16 +46,45 @@ export class SVGCanvas {
     }
 
     setupEventListeners() {
-        // Mouse events on SVG
+        // Mouse down/dblclick/wheel on the SVG; move/up on the window so drags
+        // keep working when the pointer leaves the canvas
         this.svg.addEventListener('mousedown', this.handleMouseDown.bind(this));
-        this.svg.addEventListener('mousemove', this.handleMouseMove.bind(this));
-        this.svg.addEventListener('mouseup', this.handleMouseUp.bind(this));
-        this.svg.addEventListener('mouseleave', this.handleMouseLeave.bind(this));
+        window.addEventListener('mousemove', this.handleMouseMove.bind(this));
+        window.addEventListener('mouseup', this.handleMouseUp.bind(this));
         this.svg.addEventListener('wheel', this.handleWheel.bind(this), { passive: false });
         this.svg.addEventListener('dblclick', this.handleDoubleClick.bind(this));
 
         // Context menu
-        this.svg.addEventListener('contextmenu', (e) => e.preventDefault());
+        this.svg.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            this.eventBus.emit(Events.CONTEXT_MENU, {
+                point: this.screenToSVG(e.clientX, e.clientY),
+                target: e.target,
+                clientX: e.clientX,
+                clientY: e.clientY
+            });
+        });
+
+        // Track the active tool (the Pan tool pans with the left button)
+        this.eventBus.on(Events.TOOL_SELECTED, ({ toolId }) => {
+            this.currentTool = toolId;
+        });
+
+        // Hold Space to pan temporarily
+        window.addEventListener('keydown', (e) => {
+            if (e.code === 'Space' && !e.repeat && !SVGCanvas.isTypingTarget(e.target)) {
+                this.spaceHeld = true;
+                this.svg.classList.add('cursor-pan');
+                e.preventDefault();
+            }
+        });
+        window.addEventListener('keyup', (e) => {
+            if (e.code === 'Space') {
+                this.spaceHeld = false;
+                this.svg.classList.remove('cursor-pan');
+                this.setCursor(this.cursor);
+            }
+        });
 
         // Zoom buttons
         document.getElementById('zoom-in')?.addEventListener('click', () => this.zoomBy(0.1));
@@ -92,8 +124,9 @@ export class SVGCanvas {
     handleMouseDown(e) {
         const point = this.screenToSVG(e.clientX, e.clientY);
 
-        // Middle mouse button or space+click for panning
-        if (e.button === 1 || (e.button === 0 && e.altKey)) {
+        // Middle button, Alt+drag, Space+drag or the Pan tool pan the view
+        if (e.button === 1 || (e.button === 0 && (e.altKey || this.spaceHeld || this.currentTool === 'pan'))) {
+            e.preventDefault();
             this.startPan(e);
             return;
         }
@@ -115,7 +148,9 @@ export class SVGCanvas {
         this.lastMousePosition = point;
 
         // Update status bar position
-        this.updatePositionDisplay(point);
+        if (this.svg.contains(e.target)) {
+            this.updatePositionDisplay(point);
+        }
 
         if (this.isPanning) {
             this.doPan(e);
@@ -135,10 +170,14 @@ export class SVGCanvas {
         }
     }
 
-    handleMouseLeave(e) {
-        if (this.isPanning) {
-            this.endPan();
-        }
+    /**
+     * Whether a keyboard event target is a text field (shortcuts must not fire)
+     * @param {EventTarget} target
+     * @returns {boolean}
+     */
+    static isTypingTarget(target) {
+        if (!target || !(target instanceof Element)) return false;
+        return target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
     }
 
     handleDoubleClick(e) {
@@ -153,10 +192,11 @@ export class SVGCanvas {
     handleWheel(e) {
         e.preventDefault();
 
-        const delta = -e.deltaY * 0.001;
+        // Proportional zoom feels the same at every zoom level
+        const factor = Math.exp(-e.deltaY * 0.0015);
         const point = this.screenToSVG(e.clientX, e.clientY);
 
-        this.zoomAtPoint(delta, point);
+        this.zoomAtPoint(this.zoom * factor - this.zoom, point);
     }
 
     handleResize() {
@@ -189,6 +229,7 @@ export class SVGCanvas {
         this.isPanning = false;
         this.panStart = null;
         this.svg.classList.remove('cursor-panning');
+        this.eventBus.emit(Events.CANVAS_PANNED, { x: this.viewBox.x, y: this.viewBox.y, done: true });
     }
 
     // Zooming
@@ -223,11 +264,63 @@ export class SVGCanvas {
         this.updateZoomDisplay();
     }
 
+    /**
+     * Bounding box of everything drawn in the connection and shape layers
+     * @returns {{x:number,y:number,width:number,height:number}|null}
+     */
+    getContentBBox() {
+        const boxes = [this.shapeLayer, this.connectionLayer]
+            .filter(layer => layer.childNodes.length > 0)
+            .map(layer => layer.getBBox())
+            .filter(b => b.width > 0 || b.height > 0);
+        if (boxes.length === 0) return null;
+        const x = Math.min(...boxes.map(b => b.x));
+        const y = Math.min(...boxes.map(b => b.y));
+        const right = Math.max(...boxes.map(b => b.x + b.width));
+        const bottom = Math.max(...boxes.map(b => b.y + b.height));
+        return { x, y, width: right - x, height: bottom - y };
+    }
+
+    /**
+     * Zoom and pan so the whole diagram is visible (never zooms past 100%)
+     */
     fitToContent() {
-        // TODO: Calculate bounding box of all shapes and fit view
-        this.viewBox.x = 0;
-        this.viewBox.y = 0;
-        this.zoom = 1;
+        const bbox = this.getContentBBox();
+        const rect = this.container.getBoundingClientRect();
+        if (!bbox || rect.width === 0 || rect.height === 0) {
+            this.setViewport({ x: 0, y: 0, zoom: 1 });
+            return;
+        }
+        const padding = 40;
+        const zoom = clamp(
+            Math.min(rect.width / (bbox.width + padding * 2), rect.height / (bbox.height + padding * 2)),
+            this.minZoom,
+            1
+        );
+        this.zoom = zoom;
+        this.viewBox.x = bbox.x + bbox.width / 2 - rect.width / zoom / 2;
+        this.viewBox.y = bbox.y + bbox.height / 2 - rect.height / zoom / 2;
+        this.updateViewBox();
+        this.updateZoomDisplay();
+        this.eventBus.emit(Events.CANVAS_ZOOMED, { zoom: this.zoom });
+    }
+
+    /**
+     * Current view position and zoom
+     * @returns {{x:number,y:number,zoom:number}}
+     */
+    getViewport() {
+        return { x: this.viewBox.x, y: this.viewBox.y, zoom: this.zoom };
+    }
+
+    /**
+     * Restore a view position and zoom
+     * @param {{x:number,y:number,zoom:number}} viewport
+     */
+    setViewport({ x = 0, y = 0, zoom = 1 } = {}) {
+        this.viewBox.x = x;
+        this.viewBox.y = y;
+        this.zoom = clamp(zoom, this.minZoom, this.maxZoom);
         this.updateViewBox();
         this.updateZoomDisplay();
     }
@@ -261,11 +354,15 @@ export class SVGCanvas {
      * @param {string} cursor - Cursor type
      */
     setCursor(cursor) {
-        // Remove all cursor classes
-        this.svg.className = 'canvas';
+        // SVGElement.className is read-only, so swap the cursor-* classes instead
+        this.cursor = cursor;
+        Array.from(this.svg.classList)
+            .filter(c => c.startsWith('cursor-'))
+            .forEach(c => this.svg.classList.remove(c));
         if (cursor) {
             this.svg.classList.add(`cursor-${cursor}`);
         }
+        if (this.spaceHeld) this.svg.classList.add('cursor-pan');
     }
 
     /**

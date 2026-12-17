@@ -297,8 +297,8 @@ export class PackagePlugin extends DiagramPlugin {
 }
 
 // Register shapes
-ShapeFactory.register('package', PackageShape, { width: 180, height: 120 });
-ShapeFactory.register('subsystem', SubsystemShape, { width: 180, height: 120 });
-ShapeFactory.register('model', ModelShape, { width: 180, height: 120 });
-ShapeFactory.register('profile', ProfileShape, { width: 180, height: 120 });
-ShapeFactory.register('namespace', NamespaceShape, { width: 150, height: 80 });
+ShapeFactory.register('package', PackageShape, { width: 180, height: 120 }, 'package');
+ShapeFactory.register('subsystem', SubsystemShape, { width: 180, height: 120 }, 'package');
+ShapeFactory.register('model', ModelShape, { width: 180, height: 120 }, 'package');
+ShapeFactory.register('profile', ProfileShape, { width: 180, height: 120 }, 'package');
+ShapeFactory.register('namespace', NamespaceShape, { width: 150, height: 80 }, 'package');

@@ -1168,6 +1168,15 @@ export class SequencePlugin extends DiagramPlugin {
                 targetArrow: 'open',
                 validSources: ['object', 'actor', 'activation'],
                 validTargets: ['object', 'actor', 'activation']
+            }),
+            // A message from a lifeline to itself (drawn as a loop, one click)
+            new ConnectorDefinition({
+                type: 'selfMessage',
+                name: 'Self Call',
+                lineStyle: 'solid',
+                targetArrow: 'filled',
+                validSources: ['object', 'actor', 'activation', 'boundary'],
+                validTargets: ['object', 'actor', 'activation', 'boundary']
             })
         ];
     }
@@ -1228,10 +1237,10 @@ export class SequencePlugin extends DiagramPlugin {
 }
 
 // Register shapes with factory
-ShapeFactory.register('object', SequenceObject, { width: 120, height: 50 });
-ShapeFactory.register('actor', SequenceActor, { width: 60, height: 80 });
-ShapeFactory.register('activation', ActivationBar, { width: 16, height: 60 });
-ShapeFactory.register('fragment', CombinedFragment, { width: 200, height: 120 });
-ShapeFactory.register('destroy', DestroyMarker, { width: 24, height: 24 });
-ShapeFactory.register('endpoint', MessageEndpoint, { width: 16, height: 16 });
-ShapeFactory.register('boundary', BoundaryObject, { width: 100, height: 50 });
+ShapeFactory.register('object', SequenceObject, { width: 120, height: 50 }, 'sequence');
+ShapeFactory.register('actor', SequenceActor, { width: 60, height: 80 }, 'sequence');
+ShapeFactory.register('activation', ActivationBar, { width: 16, height: 60 }, 'sequence');
+ShapeFactory.register('fragment', CombinedFragment, { width: 200, height: 120 }, 'sequence');
+ShapeFactory.register('destroy', DestroyMarker, { width: 24, height: 24 }, 'sequence');
+ShapeFactory.register('endpoint', MessageEndpoint, { width: 16, height: 16 }, 'sequence');
+ShapeFactory.register('boundary', BoundaryObject, { width: 100, height: 50 }, 'sequence');

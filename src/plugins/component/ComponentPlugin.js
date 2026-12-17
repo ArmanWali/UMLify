@@ -495,9 +495,9 @@ export class ComponentPlugin extends DiagramPlugin {
 }
 
 // Register shapes
-ShapeFactory.register('component', ComponentShape, { width: 140, height: 80 });
-ShapeFactory.register('interface', InterfaceLollipop, { width: 60, height: 40 });
-ShapeFactory.register('port', PortShape, { width: 16, height: 16 });
-ShapeFactory.register('provided', ProvidedInterface, { width: 30, height: 30 });
-ShapeFactory.register('required', RequiredInterface, { width: 30, height: 30 });
-ShapeFactory.register('artifact', ArtifactShape, { width: 100, height: 70 });
+ShapeFactory.register('component', ComponentShape, { width: 140, height: 80 }, 'component');
+ShapeFactory.register('interface', InterfaceLollipop, { width: 60, height: 40 }, 'component');
+ShapeFactory.register('port', PortShape, { width: 16, height: 16 }, 'component');
+ShapeFactory.register('provided', ProvidedInterface, { width: 30, height: 30 }, 'component');
+ShapeFactory.register('required', RequiredInterface, { width: 30, height: 30 }, 'component');
+ShapeFactory.register('artifact', ArtifactShape, { width: 100, height: 70 }, 'component');

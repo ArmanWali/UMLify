@@ -442,6 +442,6 @@ export class ClassPlugin extends DiagramPlugin {
 }
 
 // Register shapes
-ShapeFactory.register('class', ClassShape, { width: 150, height: 120 });
-ShapeFactory.register('interface', InterfaceShape, { width: 150, height: 120 });
-ShapeFactory.register('package', PackageShape, { width: 200, height: 150 });
+ShapeFactory.register('class', ClassShape, { width: 150, height: 120 }, 'class');
+ShapeFactory.register('interface', InterfaceShape, { width: 150, height: 120 }, 'class');
+ShapeFactory.register('package', PackageShape, { width: 200, height: 150 }, 'class');

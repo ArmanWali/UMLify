@@ -1,60 +1,52 @@
 /**
- * TextEditor - Handles in-place text editing for shapes
+ * TextEditor - In-place text editing for shapes (name, guard...) and
+ * connection labels. Every edit goes through the CommandManager so it can be undone.
  */
 
 import { EventBus, Events } from '../core/EventBus.js';
+import { CommandManager } from '../core/CommandManager.js';
+import { UpdatePropertyCommand } from '../commands/Commands.js';
+import { Connection } from '../shapes/Connection.js';
 
 export class TextEditor {
     constructor(canvas) {
         this.canvas = canvas;
         this.eventBus = EventBus.getInstance();
+        this.commandManager = CommandManager.getInstance();
 
-        this.activeShape = null;
+        this.activeElement = null;
         this.inputElement = null;
-        this.propertyKey = 'name'; // Default property to edit
+        this.propertyKey = 'name';
 
         this.init();
     }
 
     init() {
-        // Create the input container (hidden by default)
         this.createInputElement();
+        // The overlay is positioned in screen space; finish if the view changes
+        this.eventBus.on(Events.CANVAS_ZOOMED, () => this.finishEditing());
+        this.eventBus.on(Events.CANVAS_PANNED, () => this.finishEditing());
+        this.eventBus.on(Events.DIAGRAM_TYPE_CHANGED, () => this.cancelEditing());
     }
 
     createInputElement() {
-        // Create a container div for the input
         this.container = document.createElement('div');
         this.container.className = 'text-editor-container';
-        this.container.style.cssText = `
-            position: absolute;
-            display: none;
-            z-index: 1000;
-        `;
+        this.container.style.cssText = 'position: fixed; display: none; z-index: 1000;';
 
-        // Create the actual input
         this.inputElement = document.createElement('input');
         this.inputElement.type = 'text';
         this.inputElement.className = 'text-editor-input';
-        this.inputElement.style.cssText = `
-            font-family: var(--font-family, 'Inter', sans-serif);
-            font-size: 14px;
-            font-weight: 600;
-            text-align: center;
-            border: 2px solid #0066FF;
-            border-radius: 4px;
-            padding: 4px 8px;
-            outline: none;
-            background: white;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.15);
-            min-width: 80px;
-        `;
+        this.inputElement.setAttribute('aria-label', 'Edit text');
 
-        // Handle events
-        this.inputElement.addEventListener('blur', this.finishEditing.bind(this));
+        this.inputElement.addEventListener('blur', () => this.finishEditing());
         this.inputElement.addEventListener('keydown', (e) => {
+            e.stopPropagation();
             if (e.key === 'Enter') {
+                e.preventDefault();
                 this.finishEditing();
             } else if (e.key === 'Escape') {
+                e.preventDefault();
                 this.cancelEditing();
             }
         });
@@ -64,64 +56,68 @@ export class TextEditor {
     }
 
     /**
-     * Start editing text for a shape
-     * @param {Shape} shape - Shape to edit
-     * @param {string} propertyKey - Property key to edit (default: 'name')
+     * Start editing a text property
+     * @param {Shape|Connection} element - Shape or connection to edit
+     * @param {string} propertyKey - Property to edit ('name', 'label', ...)
      */
-    startEditing(shape, propertyKey = 'name') {
-        if (this.activeShape) {
+    startEditing(element, propertyKey = 'name') {
+        if (this.activeElement) {
             this.finishEditing();
         }
 
-        this.activeShape = shape;
+        this.activeElement = element;
         this.propertyKey = propertyKey;
 
-        // Get shape position in screen coordinates
-        const bounds = shape.getBounds();
-        const screenPos = this.canvas.svgToScreen(
-            bounds.x + bounds.width / 2,
-            bounds.y + bounds.height / 2
-        );
+        let centerX, centerY, width;
+        if (element instanceof Connection) {
+            const path = element.getPath();
+            if (path.length < 2) {
+                this.activeElement = null;
+                return;
+            }
+            const { point } = Connection.midpointOf(path);
+            centerX = point.x;
+            centerY = point.y;
+            width = 160;
+        } else {
+            const bounds = element.getBounds();
+            centerX = bounds.x + bounds.width / 2;
+            // Compartment shapes keep their name near the top
+            centerY = element.properties.attributes ? bounds.y + 24 : bounds.y + bounds.height / 2;
+            width = Math.max(bounds.width * this.canvas.zoom, 120);
+        }
 
-        // Position the input
-        const inputWidth = Math.max(bounds.width, 100);
-        this.container.style.left = `${screenPos.x - inputWidth / 2}px`;
-        this.container.style.top = `${screenPos.y - 15}px`;
+        const screen = this.canvas.svgToScreen(centerX, centerY);
+        this.container.style.left = `${screen.x - width / 2}px`;
+        this.container.style.top = `${screen.y - 16}px`;
         this.container.style.display = 'block';
+        this.inputElement.style.width = `${width}px`;
+        this.inputElement.value = element.properties[propertyKey] ?? '';
 
-        this.inputElement.style.width = `${inputWidth}px`;
-        this.inputElement.value = shape.properties[propertyKey] || '';
+        element.element?.classList.add('is-editing');
 
-        // Focus and select
-        setTimeout(() => {
+        requestAnimationFrame(() => {
             this.inputElement.focus();
             this.inputElement.select();
-        }, 10);
-
-        // Hide the shape's text temporarily
-        if (shape.element) {
-            const textEl = shape.element.querySelector('.shape__text--name');
-            if (textEl) {
-                textEl.style.opacity = '0';
-            }
-        }
+        });
     }
 
     /**
-     * Finish editing and save changes
+     * Finish editing and save changes (as an undoable command)
      */
     finishEditing() {
-        if (!this.activeShape) return;
+        if (!this.activeElement) return;
 
+        const element = this.activeElement;
+        const key = this.propertyKey;
         const newValue = this.inputElement.value;
-        const oldValue = this.activeShape.properties[this.propertyKey];
-
-        if (newValue !== oldValue) {
-            this.activeShape.setProperty(this.propertyKey, newValue);
-            this.eventBus.emit(Events.SHAPE_UPDATED, { shape: this.activeShape });
-        }
+        const oldValue = element.properties[key] ?? '';
 
         this.cleanup();
+
+        if (newValue !== oldValue) {
+            this.commandManager.execute(new UpdatePropertyCommand(element, key, oldValue, newValue));
+        }
     }
 
     /**
@@ -131,26 +127,16 @@ export class TextEditor {
         this.cleanup();
     }
 
-    /**
-     * Cleanup after editing
-     */
     cleanup() {
-        // Show shape text again
-        if (this.activeShape && this.activeShape.element) {
-            const textEl = this.activeShape.element.querySelector('.shape__text--name');
-            if (textEl) {
-                textEl.style.opacity = '1';
-            }
-        }
-
+        this.activeElement?.element?.classList.remove('is-editing');
         this.container.style.display = 'none';
-        this.activeShape = null;
+        this.activeElement = null;
     }
 
     /**
      * Check if currently editing
      */
     isEditing() {
-        return this.activeShape !== null;
+        return this.activeElement !== null;
     }
 }
