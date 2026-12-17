@@ -1,67 +1,47 @@
 /**
  * ShapeFactory - Factory Pattern Implementation
- * Creates shapes based on type
+ *
+ * Creates shapes from type names. Names are scoped by diagram type, because
+ * 'interface' and 'package' mean different shapes in different diagrams.
  */
 
 import { Shape } from './Shape.js';
 
 class ShapeFactoryClass {
-    constructor() {
-        this.shapeClasses = new Map();
-        this.shapeDefaults = new Map();
-    }
+    #classes = new Map();
 
     /**
-     * Register a shape class for a type
-     * @param {string} type - Shape type
-     * @param {Function} ShapeClass - Shape class constructor
-     * @param {Object} defaults - Default properties
+     * @param {string} diagramType
+     * @param {typeof Shape} ShapeClass - its static `type` is the name
      */
-    register(type, ShapeClass, defaults = {}) {
-        this.shapeClasses.set(type, ShapeClass);
-        this.shapeDefaults.set(type, defaults);
+    register(diagramType, ShapeClass) {
+        this.#classes.set(`${diagramType}:${ShapeClass.type}`, ShapeClass);
+    }
+
+    has(diagramType, type) {
+        return this.#classes.has(`${diagramType}:${type}`);
     }
 
     /**
-     * Create a shape
-     * @param {string} type - Shape type
-     * @param {Object} options - Shape options
+     * @param {string} type
+     * @param {Object} options - shape options; options.diagramType selects the scope
      * @returns {Shape}
      */
     create(type, options = {}) {
-        const ShapeClass = this.shapeClasses.get(type) || Shape;
-        const defaults = this.shapeDefaults.get(type) || {};
-
-        return new ShapeClass({
-            type,
-            ...defaults,
-            ...options
-        });
+        const ShapeClass = this.#classes.get(`${options.diagramType}:${type}`);
+        if (!ShapeClass) throw new Error(`Unknown shape "${type}" in ${options.diagramType} diagram`);
+        return new ShapeClass(options);
     }
 
     /**
-     * Check if a type is registered
-     * @param {string} type - Shape type
-     * @returns {boolean}
+     * Recreate a shape from Shape#toJSON output
+     * @param {Object} data
+     * @param {Object} [overrides] - e.g. a new id and position when pasting
+     * @returns {Shape}
      */
-    has(type) {
-        return this.shapeClasses.has(type);
-    }
-
-    /**
-     * Get all registered types
-     * @returns {string[]}
-     */
-    getTypes() {
-        return Array.from(this.shapeClasses.keys());
+    fromJSON(data, overrides = {}) {
+        return this.create(data.type, { ...data.extra, ...data, ...overrides });
     }
 }
 
-// Singleton export
 export const ShapeFactory = new ShapeFactoryClass();
-
-// Register base shape
-ShapeFactory.register('rectangle', Shape, {
-    width: 120,
-    height: 60
-});

@@ -1,221 +1,97 @@
 /**
  * PluginRegistry - Strategy Pattern Implementation
- * Manages diagram type plugins and provides diagram-specific behaviors
+ * Each diagram type is a DiagramPlugin; the active one decides which shapes and
+ * connectors are offered and which connections are allowed.
  */
 
 import { EventBus, Events } from './EventBus.js';
+import { ShapeFactory } from '../shapes/ShapeFactory.js';
+import { NoteShape } from '../shapes/NoteShape.js';
 
 /**
- * DiagramPlugin Interface
- * Each diagram type must implement this interface
+ * Connector definition
+ * @typedef {Object} ConnectorDefinition
+ * @property {string} type
+ * @property {string} label - name in the toolbox
+ * @property {string} [shortcut]
+ * @property {string} [lineStyle] - 'solid' | 'dashed' | 'dotted'
+ * @property {string} [sourceArrow] - see LINE_ENDS in shapes/draw.js
+ * @property {string} [targetArrow]
+ * @property {string} [text] - label given to new connectors, e.g. «include»
+ * @property {boolean} [self] - always connects a shape to itself, with one click
  */
+
+/** Available in every diagram type */
+const NOTE_ANCHOR = { type: 'noteAnchor', label: 'Note Anchor', lineStyle: 'dashed' };
+
 export class DiagramPlugin {
-    constructor() {
-        if (this.constructor === DiagramPlugin) {
-            throw new Error('DiagramPlugin is abstract and cannot be instantiated');
+    get id() { throw new Error('Must implement id'); }
+    get name() { throw new Error('Must implement name'); }
+
+    /** @returns {Array<typeof Shape>} shape classes in toolbox order */
+    get shapes() { return []; }
+
+    /** @returns {ConnectorDefinition[]} */
+    get connectors() { return []; }
+
+    getShapeTools() { return [...this.shapes, NoteShape]; }
+    getConnectorTools() { return [...this.connectors, NOTE_ANCHOR]; }
+    getShape(type) { return this.getShapeTools().find(s => s.type === type) || null; }
+    getConnector(type) { return this.getConnectorTools().find(c => c.type === type) || null; }
+
+    /**
+     * Check a connection before it is created
+     * @returns {string|null} a message for the user, or null if it is allowed
+     */
+    checkConnection(source, target, type) {
+        const notes = [source, target].filter(s => s.type === NoteShape.type).length;
+        if (type === NOTE_ANCHOR.type) {
+            return notes === 1 ? null : 'A note anchor joins a note to another element.';
         }
+        if (notes) return 'Use a Note Anchor to connect a note.';
+        return this.checkRules(source, target, type);
     }
 
-    // Identity
-    get id() { throw new Error('Must implement id getter'); }
-    get name() { throw new Error('Must implement name getter'); }
-    get icon() { throw new Error('Must implement icon getter'); }
-    get color() { return '#666666'; }
-
-    // Tools
-    getShapeTools() { return []; }
-    getConnectorTools() { return []; }
-
-    // Shape definitions
-    getShapeDefinitions() { return {}; }
-
-    // Connection rules
-    getConnectorTypes() { return []; }
-    validateConnection(sourceShape, targetShape, connectorType) { return true; }
-
-    // Rendering
-    renderShape(shape, svgContext) { throw new Error('Must implement renderShape'); }
-    renderConnector(connection, svgContext) { throw new Error('Must implement renderConnector'); }
-
-    // Property editors
-    getPropertyEditors(element) { return []; }
-
-    // Lifecycle
-    onActivate() { }
-    onDeactivate() { }
+    /** Diagram-specific rules; same return value as checkConnection */
+    checkRules(source, target, type) { return null; }
 }
 
 /**
  * PluginRegistry - Singleton
- * Manages all diagram type plugins
  */
 export class PluginRegistry {
     static #instance = null;
 
-    constructor() {
-        if (PluginRegistry.#instance) {
-            return PluginRegistry.#instance;
-        }
-
-        this.plugins = new Map();
-        this.activePlugin = null;
-        this.eventBus = EventBus.getInstance();
-
-        PluginRegistry.#instance = this;
-    }
-
     static getInstance() {
-        if (!PluginRegistry.#instance) {
-            PluginRegistry.#instance = new PluginRegistry();
-        }
+        PluginRegistry.#instance ??= new PluginRegistry();
         return PluginRegistry.#instance;
     }
 
-    /**
-     * Register a diagram plugin
-     * @param {DiagramPlugin} plugin - Plugin instance
-     */
+    constructor() {
+        if (PluginRegistry.#instance) return PluginRegistry.#instance;
+        this.plugins = new Map();
+        this.activePlugin = null;
+        this.eventBus = EventBus.getInstance();
+        PluginRegistry.#instance = this;
+    }
+
+    /** Add a diagram type and register its shapes with the factory */
     register(plugin) {
-        if (!(plugin instanceof DiagramPlugin)) {
-            throw new Error('Plugin must extend DiagramPlugin');
-        }
+        if (!(plugin instanceof DiagramPlugin)) throw new Error('Plugin must extend DiagramPlugin');
         this.plugins.set(plugin.id, plugin);
-        console.log(`Registered plugin: ${plugin.name}`);
+        plugin.getShapeTools().forEach(ShapeClass => ShapeFactory.register(plugin.id, ShapeClass));
     }
 
-    /**
-     * Get a plugin by ID
-     * @param {string} id - Plugin ID
-     * @returns {DiagramPlugin}
-     */
-    get(id) {
-        return this.plugins.get(id);
-    }
+    get(id) { return this.plugins.get(id); }
+    has(id) { return this.plugins.has(id); }
+    getAll() { return Array.from(this.plugins.values()); }
+    getActive() { return this.activePlugin; }
 
-    /**
-     * Get all registered plugins
-     * @returns {DiagramPlugin[]}
-     */
-    getAll() {
-        return Array.from(this.plugins.values());
-    }
-
-    /**
-     * Get all plugin IDs
-     * @returns {string[]}
-     */
-    getPluginIds() {
-        return Array.from(this.plugins.keys());
-    }
-
-    /**
-     * Activate a plugin (switch diagram type)
-     * @param {string} id - Plugin ID
-     */
+    /** Switch to a diagram type */
     activate(id) {
         const plugin = this.plugins.get(id);
-        if (!plugin) {
-            throw new Error(`Plugin not found: ${id}`);
-        }
-
-        // Deactivate current plugin
-        if (this.activePlugin) {
-            this.activePlugin.onDeactivate();
-        }
-
-        // Activate new plugin
+        if (!plugin) throw new Error(`Plugin not found: ${id}`);
         this.activePlugin = plugin;
-        plugin.onActivate();
-
-        this.eventBus.emit(Events.DIAGRAM_TYPE_CHANGED, {
-            pluginId: id,
-            plugin: plugin
-        });
-
-        console.log(`Activated plugin: ${plugin.name}`);
-    }
-
-    /**
-     * Get the currently active plugin
-     * @returns {DiagramPlugin}
-     */
-    getActive() {
-        return this.activePlugin;
-    }
-
-    /**
-     * Check if a plugin is registered
-     * @param {string} id - Plugin ID
-     * @returns {boolean}
-     */
-    has(id) {
-        return this.plugins.has(id);
-    }
-}
-
-/**
- * Tool Definition
- * Represents a tool in the toolbar
- */
-export class ToolDefinition {
-    constructor({ id, name, icon, type = 'shape', shortcut = null, cursor = 'crosshair' }) {
-        this.id = id;
-        this.name = name;
-        this.icon = icon;
-        this.type = type; // 'shape', 'connector', 'action'
-        this.shortcut = shortcut;
-        this.cursor = cursor;
-    }
-}
-
-/**
- * ShapeDefinition
- * Defines how a shape type is created and rendered
- */
-export class ShapeDefinition {
-    constructor({
-        type,
-        name,
-        defaultWidth = 120,
-        defaultHeight = 60,
-        minWidth = 40,
-        minHeight = 30,
-        resizable = true,
-        hasText = true,
-        connectionPoints = ['top', 'right', 'bottom', 'left']
-    }) {
-        this.type = type;
-        this.name = name;
-        this.defaultWidth = defaultWidth;
-        this.defaultHeight = defaultHeight;
-        this.minWidth = minWidth;
-        this.minHeight = minHeight;
-        this.resizable = resizable;
-        this.hasText = hasText;
-        this.connectionPoints = connectionPoints;
-    }
-}
-
-/**
- * ConnectorDefinition
- * Defines how a connector type is created and rendered
- */
-export class ConnectorDefinition {
-    constructor({
-        type,
-        name,
-        lineStyle = 'solid', // 'solid', 'dashed', 'dotted'
-        sourceArrow = 'none',
-        targetArrow = 'filled',
-        validSources = [], // Empty means all
-        validTargets = []  // Empty means all
-    }) {
-        this.type = type;
-        this.name = name;
-        this.lineStyle = lineStyle;
-        this.sourceArrow = sourceArrow;
-        this.targetArrow = targetArrow;
-        this.validSources = validSources;
-        this.validTargets = validTargets;
+        this.eventBus.emit(Events.DIAGRAM_TYPE_CHANGED, { pluginId: id, plugin });
     }
 }

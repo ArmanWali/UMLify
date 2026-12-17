@@ -1,156 +1,95 @@
 /**
- * TextEditor - Handles in-place text editing for shapes
+ * TextEditor - edits text in place on the canvas: names, connector labels,
+ * notes and whole member lists. Each edit is one undoable command.
  */
 
 import { EventBus, Events } from '../core/EventBus.js';
+import { CommandManager } from '../core/CommandManager.js';
+import { UpdatePropertyCommand } from '../commands/Commands.js';
+import { Connection } from '../shapes/Connection.js';
+import { formatList, parseList, usesColumns } from '../utils/members.js';
 
 export class TextEditor {
     constructor(canvas) {
         this.canvas = canvas;
-        this.eventBus = EventBus.getInstance();
+        this.commandManager = CommandManager.getInstance();
+        this.active = null; // { element, key, list, input, original }
 
-        this.activeShape = null;
-        this.inputElement = null;
-        this.propertyKey = 'name'; // Default property to edit
-
-        this.init();
+        const bus = EventBus.getInstance();
+        bus.on(Events.CANVAS_VIEW_CHANGED, () => this.finish());
     }
 
-    init() {
-        // Create the input container (hidden by default)
-        this.createInputElement();
-    }
+    isEditing() { return this.active !== null; }
 
-    createInputElement() {
-        // Create a container div for the input
-        this.container = document.createElement('div');
-        this.container.className = 'text-editor-container';
-        this.container.style.cssText = `
-            position: absolute;
-            display: none;
-            z-index: 1000;
-        `;
+    /**
+     * @param {Shape|Connection} element
+     * @param {Point} [point] - canvas point that was double-clicked
+     */
+    start(element, point = null) {
+        this.finish();
+        const isConnection = element instanceof Connection;
+        let target;
+        if (isConnection) {
+            const path = element.getPath();
+            if (path.length < 2) return;
+            const { point: mid } = Connection.midpointOf(path);
+            target = { key: 'label', box: { x: mid.x - 80, y: mid.y - 16, width: 160, height: 32 } };
+        } else {
+            target = element.getTextTarget(point && { x: point.x - element.x, y: point.y - element.y });
+            if (!target) return;
+            target.box = { ...target.box, x: target.box.x + element.x, y: target.box.y + element.y };
+        }
 
-        // Create the actual input
-        this.inputElement = document.createElement('input');
-        this.inputElement.type = 'text';
-        this.inputElement.className = 'text-editor-input';
-        this.inputElement.style.cssText = `
-            font-family: var(--font-family, 'Inter', sans-serif);
-            font-size: 14px;
-            font-weight: 600;
-            text-align: center;
-            border: 2px solid #0066FF;
-            border-radius: 4px;
-            padding: 4px 8px;
-            outline: none;
-            background: white;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.15);
-            min-width: 80px;
-        `;
+        const { key, list = false, multiline = list, box } = target;
+        const { zoom } = this.canvas.view;
+        const scale = Math.max(0.9, Math.min(zoom, 2));
+        const value = element.properties[key];
+        const original = list ? formatList(value) : value ?? '';
 
-        // Handle events
-        this.inputElement.addEventListener('blur', this.finishEditing.bind(this));
-        this.inputElement.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                this.finishEditing();
-            } else if (e.key === 'Escape') {
-                this.cancelEditing();
+        const input = document.createElement(multiline ? 'textarea' : 'input');
+        input.className = `text-editor${multiline ? ' text-editor--multiline' : ''}`;
+        input.value = original;
+        input.setAttribute('aria-label', 'Edit text');
+        input.style.fontSize = `${13 * scale}px`;
+
+        const at = this.canvas.toClient(box.x, box.y);
+        const width = Math.max(box.width * zoom, multiline ? 220 : 130);
+        const height = multiline ? Math.max(box.height * zoom, 110) : 32;
+        input.style.left = `${Math.max(4, Math.min(at.x + (box.width * zoom - width) / 2, innerWidth - width - 4))}px`;
+        input.style.top = `${Math.max(4, Math.min(multiline ? at.y : at.y + (box.height * zoom - height) / 2, innerHeight - height - 4))}px`;
+        input.style.width = `${width}px`;
+        input.style.height = `${height}px`;
+
+        input.addEventListener('blur', () => this.finish());
+        input.addEventListener('keydown', e => {
+            e.stopPropagation();
+            if (e.key === 'Escape') this.cancel();
+            else if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                this.finish();
             }
         });
 
-        this.container.appendChild(this.inputElement);
-        document.body.appendChild(this.container);
+        document.body.appendChild(input);
+        this.active = { element, key, list, input, original };
+        input.focus();
+        input.select();
     }
 
-    /**
-     * Start editing text for a shape
-     * @param {Shape} shape - Shape to edit
-     * @param {string} propertyKey - Property key to edit (default: 'name')
-     */
-    startEditing(shape, propertyKey = 'name') {
-        if (this.activeShape) {
-            this.finishEditing();
-        }
-
-        this.activeShape = shape;
-        this.propertyKey = propertyKey;
-
-        // Get shape position in screen coordinates
-        const bounds = shape.getBounds();
-        const screenPos = this.canvas.svgToScreen(
-            bounds.x + bounds.width / 2,
-            bounds.y + bounds.height / 2
-        );
-
-        // Position the input
-        const inputWidth = Math.max(bounds.width, 100);
-        this.container.style.left = `${screenPos.x - inputWidth / 2}px`;
-        this.container.style.top = `${screenPos.y - 15}px`;
-        this.container.style.display = 'block';
-
-        this.inputElement.style.width = `${inputWidth}px`;
-        this.inputElement.value = shape.properties[propertyKey] || '';
-
-        // Focus and select
-        setTimeout(() => {
-            this.inputElement.focus();
-            this.inputElement.select();
-        }, 10);
-
-        // Hide the shape's text temporarily
-        if (shape.element) {
-            const textEl = shape.element.querySelector('.shape__text--name');
-            if (textEl) {
-                textEl.style.opacity = '0';
-            }
-        }
+    finish() {
+        const active = this.active;
+        if (!active) return;
+        const value = active.input.value;
+        this.cancel();
+        if (value === active.original) return;
+        this.commandManager.execute(new UpdatePropertyCommand(
+            active.element, active.key, active.list ? parseList(value, usesColumns(active.element)) : value
+        ));
     }
 
-    /**
-     * Finish editing and save changes
-     */
-    finishEditing() {
-        if (!this.activeShape) return;
-
-        const newValue = this.inputElement.value;
-        const oldValue = this.activeShape.properties[this.propertyKey];
-
-        if (newValue !== oldValue) {
-            this.activeShape.setProperty(this.propertyKey, newValue);
-            this.eventBus.emit(Events.SHAPE_UPDATED, { shape: this.activeShape });
-        }
-
-        this.cleanup();
-    }
-
-    /**
-     * Cancel editing without saving
-     */
-    cancelEditing() {
-        this.cleanup();
-    }
-
-    /**
-     * Cleanup after editing
-     */
-    cleanup() {
-        // Show shape text again
-        if (this.activeShape && this.activeShape.element) {
-            const textEl = this.activeShape.element.querySelector('.shape__text--name');
-            if (textEl) {
-                textEl.style.opacity = '1';
-            }
-        }
-
-        this.container.style.display = 'none';
-        this.activeShape = null;
-    }
-
-    /**
-     * Check if currently editing
-     */
-    isEditing() {
-        return this.activeShape !== null;
+    cancel() {
+        const active = this.active;
+        this.active = null; // first, because removing the input fires blur
+        active?.input.remove();
     }
 }

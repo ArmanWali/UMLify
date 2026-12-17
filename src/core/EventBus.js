@@ -92,48 +92,41 @@ export class EventBus {
 
 // Event name constants
 export const Events = {
-    // Diagram events
+    // Diagram
     DIAGRAM_TYPE_CHANGED: 'diagram:typeChanged',
-    DIAGRAM_LOADED: 'diagram:loaded',
-    DIAGRAM_SAVED: 'diagram:saved',
     DIAGRAM_MODIFIED: 'diagram:modified',
-    
-    // Tool events
-    TOOL_SELECTED: 'tool:selected',
-    TOOL_DESELECTED: 'tool:deselected',
-    
-    // Shape events
+
+    // Shapes and connections
     SHAPE_ADDED: 'shape:added',
     SHAPE_REMOVED: 'shape:removed',
-    SHAPE_MOVED: 'shape:moved',
-    SHAPE_RESIZED: 'shape:resized',
-    SHAPE_SELECTED: 'shape:selected',
-    SHAPE_DESELECTED: 'shape:deselected',
     SHAPE_UPDATED: 'shape:updated',
-    
-    // Connection events
+    SHAPES_MOVED: 'shape:moved',
     CONNECTION_ADDED: 'connection:added',
     CONNECTION_REMOVED: 'connection:removed',
     CONNECTION_UPDATED: 'connection:updated',
-    CONNECTION_SELECTED: 'connection:selected',
-    
-    // Selection events
+
+    // Selection: { shapes, connections, count, primary }
     SELECTION_CHANGED: 'selection:changed',
-    SELECTION_CLEARED: 'selection:cleared',
-    
-    // Canvas events
-    CANVAS_CLICKED: 'canvas:clicked',
-    CANVAS_PANNED: 'canvas:panned',
-    CANVAS_ZOOMED: 'canvas:zoomed',
-    CANVAS_MOUSE_MOVE: 'canvas:mouseMove',
-    
-    // Command events (for undo/redo)
-    COMMAND_EXECUTED: 'command:executed',
-    COMMAND_UNDONE: 'command:undone',
-    COMMAND_REDONE: 'command:redone',
+
+    // Canvas input, in canvas coordinates
+    CANVAS_PRESSED: 'canvas:pressed',
+    CANVAS_MOVED: 'canvas:moved',
+    CANVAS_RELEASED: 'canvas:released',
+    CANVAS_CANCELLED: 'canvas:cancelled',
+    CANVAS_DOUBLE_CLICKED: 'canvas:doubleClicked',
+    CANVAS_CONTEXT_MENU: 'canvas:contextMenu',
+    CANVAS_VIEW_CHANGED: 'canvas:viewChanged',
+
+    // Tools
+    TOOL_REQUESTED: 'tool:requested',
+    TOOL_SELECTED: 'tool:selected',
+    TOOL_DROPPED: 'tool:dropped',
+
+    // Undo history
     HISTORY_CHANGED: 'history:changed',
-    
-    // UI events
-    PROPERTIES_UPDATED: 'properties:updated',
-    STATUS_UPDATED: 'status:updated'
+
+    // Interface
+    NOTIFY: 'ui:notify',
+    SHOW_CONTEXT_MENU: 'ui:showContextMenu',
+    APP_ACTION: 'app:action'
 };

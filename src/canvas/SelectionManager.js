@@ -1,195 +1,60 @@
 /**
- * SelectionManager - Manages selection state and operations
+ * SelectionManager - which shapes and connections are selected
  */
 
 import { EventBus, Events } from '../core/EventBus.js';
-import { Rectangle } from '../utils/geometry.js';
 
 export class SelectionManager {
     constructor() {
-        this.selectedShapes = new Set();
-        this.selectedConnections = new Set();
+        this.shapes = new Set();
+        this.connections = new Set();
         this.eventBus = EventBus.getInstance();
+
+        // Deleted elements, including through undo, leave the selection
+        const drop = (set, element) => { if (set.delete(element)) this.#changed(); element.setSelected(false); };
+        this.eventBus.on(Events.SHAPE_REMOVED, ({ shape }) => drop(this.shapes, shape));
+        this.eventBus.on(Events.CONNECTION_REMOVED, ({ connection }) => drop(this.connections, connection));
     }
 
-    /**
-     * Select a shape
-     * @param {Shape} shape - Shape to select
-     * @param {boolean} addToSelection - Add to existing selection
-     */
-    selectShape(shape, addToSelection = false) {
-        if (!addToSelection) {
-            this.clearSelection();
-        }
-
-        shape.setSelected(true);
-        this.selectedShapes.add(shape);
-
-        this.eventBus.emit(Events.SHAPE_SELECTED, { shape });
-        this.emitSelectionChanged();
+    /** Replace the selection */
+    select(shapes = [], connections = []) {
+        const next = new Set([...shapes, ...connections]);
+        const now = [...this.shapes, ...this.connections];
+        if (next.size === now.length && now.every(e => next.has(e))) return;
+        now.forEach(e => { if (!next.has(e)) e.setSelected(false); });
+        this.shapes = new Set(shapes);
+        this.connections = new Set(connections);
+        next.forEach(e => e.setSelected(true));
+        this.#changed();
     }
 
-    /**
-     * Select a connection
-     * @param {Connection} connection - Connection to select
-     * @param {boolean} addToSelection - Add to existing selection
-     */
-    selectConnection(connection, addToSelection = false) {
-        if (!addToSelection) {
-            this.clearSelection();
-        }
+    clear() { this.select(); }
 
-        connection.setSelected(true);
-        this.selectedConnections.add(connection);
-
-        this.eventBus.emit(Events.CONNECTION_SELECTED, { connection });
-        this.emitSelectionChanged();
+    add(shapes = [], connections = []) {
+        this.select([...new Set([...this.shapes, ...shapes])], [...new Set([...this.connections, ...connections])]);
     }
 
-    /**
-     * Select multiple shapes
-     * @param {Shape[]} shapes - Shapes to select
-     */
-    selectShapes(shapes) {
-        this.clearSelection();
-        shapes.forEach(shape => {
-            shape.setSelected(true);
-            this.selectedShapes.add(shape);
-        });
-        this.emitSelectionChanged();
+    toggle(element, isShape) {
+        const without = (set) => [...set].filter(e => e !== element);
+        if (this.has(element)) this.select(without(this.shapes), without(this.connections));
+        else if (isShape) this.add([element]);
+        else this.add([], [element]);
     }
 
-    /**
-     * Deselect a shape
-     * @param {Shape} shape - Shape to deselect
-     */
-    deselectShape(shape) {
-        shape.setSelected(false);
-        this.selectedShapes.delete(shape);
+    has(element) { return this.shapes.has(element) || this.connections.has(element); }
+    get count() { return this.shapes.size + this.connections.size; }
+    getShapes() { return Array.from(this.shapes); }
+    getConnections() { return Array.from(this.connections); }
 
-        this.eventBus.emit(Events.SHAPE_DESELECTED, { shape });
-        this.emitSelectionChanged();
-    }
+    /** The selected element when exactly one is selected */
+    get only() { return this.count === 1 ? [...this.shapes, ...this.connections][0] : null; }
 
-    /**
-     * Toggle shape selection
-     * @param {Shape} shape - Shape to toggle
-     */
-    toggleShape(shape) {
-        if (this.selectedShapes.has(shape)) {
-            this.deselectShape(shape);
-        } else {
-            this.selectShape(shape, true);
-        }
-    }
-
-    /**
-     * Clear all selections
-     */
-    clearSelection() {
-        this.selectedShapes.forEach(shape => shape.setSelected(false));
-        this.selectedConnections.forEach(conn => conn.setSelected(false));
-
-        this.selectedShapes.clear();
-        this.selectedConnections.clear();
-
-        this.eventBus.emit(Events.SELECTION_CLEARED, {});
-        this.emitSelectionChanged();
-    }
-
-    /**
-     * Check if anything is selected
-     * @returns {boolean}
-     */
-    hasSelection() {
-        return this.selectedShapes.size > 0 || this.selectedConnections.size > 0;
-    }
-
-    /**
-     * Get selected shapes
-     * @returns {Shape[]}
-     */
-    getSelectedShapes() {
-        return Array.from(this.selectedShapes);
-    }
-
-    /**
-     * Get selected connections
-     * @returns {Connection[]}
-     */
-    getSelectedConnections() {
-        return Array.from(this.selectedConnections);
-    }
-
-    /**
-     * Get all selected elements
-     * @returns {Array}
-     */
-    getAllSelected() {
-        return [...this.getSelectedShapes(), ...this.getSelectedConnections()];
-    }
-
-    /**
-     * Get bounding box of selection
-     * @returns {Rectangle|null}
-     */
-    getSelectionBounds() {
-        const shapes = this.getSelectedShapes();
-        if (shapes.length === 0) return null;
-
-        let bounds = shapes[0].getBounds();
-        for (let i = 1; i < shapes.length; i++) {
-            bounds = bounds.union(shapes[i].getBounds());
-        }
-        return bounds;
-    }
-
-    /**
-     * Get the first (or only) selected element
-     * @returns {Shape|Connection|null}
-     */
-    getPrimarySelection() {
-        if (this.selectedShapes.size > 0) {
-            return this.selectedShapes.values().next().value;
-        }
-        if (this.selectedConnections.size > 0) {
-            return this.selectedConnections.values().next().value;
-        }
-        return null;
-    }
-
-    /**
-     * Check if a shape is selected
-     * @param {Shape} shape - Shape to check
-     * @returns {boolean}
-     */
-    isSelected(shape) {
-        return this.selectedShapes.has(shape);
-    }
-
-    emitSelectionChanged() {
-        const shapes = this.getSelectedShapes();
-        const connections = this.getSelectedConnections();
-        const count = shapes.length + connections.length;
-
-        // Update status bar
-        const statusSelection = document.getElementById('status-selection');
-        if (statusSelection) {
-            if (count === 0) {
-                statusSelection.textContent = 'No selection';
-            } else if (count === 1) {
-                const elem = shapes[0] || connections[0];
-                statusSelection.textContent = `Selected: ${elem.type}`;
-            } else {
-                statusSelection.textContent = `Selected: ${count} elements`;
-            }
-        }
-
+    #changed() {
         this.eventBus.emit(Events.SELECTION_CHANGED, {
-            shapes,
-            connections,
-            count,
-            primary: this.getPrimarySelection()
+            shapes: this.getShapes(),
+            connections: this.getConnections(),
+            count: this.count,
+            primary: this.only
         });
     }
 }

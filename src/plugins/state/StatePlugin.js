@@ -1,579 +1,170 @@
 /**
  * State Diagram Plugin
- * Complete UML State Machine Diagram elements
  */
 
-import { DiagramPlugin, ToolDefinition, ShapeDefinition, ConnectorDefinition } from '../../core/PluginRegistry.js';
+import { DiagramPlugin } from '../../core/PluginRegistry.js';
 import { Shape } from '../../shapes/Shape.js';
-import { ShapeFactory } from '../../shapes/ShapeFactory.js';
+import { textWidth } from '../../shapes/draw.js';
 
-/**
- * Initial State (filled circle)
- */
-export class InitialState extends Shape {
-    constructor(options = {}) {
-        super({
-            ...options,
-            type: 'initial',
-            width: options.width || 30,
-            height: options.height || 30
-        });
-    }
+/** Small symbols without text */
+class Pseudostate extends Shape {
+    static width = 30;
+    static height = 30;
+    static minWidth = 16;
+    static minHeight = 16;
+    static outline = 'ellipse';
+    static properties = {};
+    static editors = [];
+}
 
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-initial');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
+export class InitialState extends Pseudostate {
+    static type = 'initial';
+    static label = 'Initial';
+    static shortcut = 'I';
+    draw(pen, w, h) { pen.ellipse(w / 2, h / 2, w / 2, h / 2, { fill: 'ink', body: true }); }
+}
 
-        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        circle.setAttribute('cx', this.width / 2);
-        circle.setAttribute('cy', this.height / 2);
-        circle.setAttribute('r', this.width / 2 - 2);
-        circle.setAttribute('fill', '#333333');
-        circle.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(circle);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const circle = this.element.querySelector('circle');
-        if (circle) {
-            circle.setAttribute('cx', this.width / 2);
-            circle.setAttribute('cy', this.height / 2);
-            circle.setAttribute('r', Math.min(this.width, this.height) / 2 - 2);
-        }
+export class FinalState extends Pseudostate {
+    static type = 'final';
+    static label = 'Final';
+    static shortcut = 'F';
+    draw(pen, w, h) {
+        pen.ellipse(w / 2, h / 2, w / 2, h / 2, { body: true });
+        pen.ellipse(w / 2, h / 2, w * 0.3, h * 0.3, { fill: 'ink' });
     }
 }
 
-/**
- * Final State (bullseye)
- */
-export class FinalState extends Shape {
-    constructor(options = {}) {
-        super({
-            ...options,
-            type: 'final',
-            width: options.width || 30,
-            height: options.height || 30
-        });
-    }
+export class ChoiceState extends Pseudostate {
+    static type = 'choice';
+    static label = 'Choice';
+    static shortcut = 'C';
+    static width = 40;
+    static height = 40;
+    static outline = 'diamond';
+    draw(pen, w, h) { pen.poly([[w / 2, 0], [w, h / 2], [w / 2, h], [0, h / 2]], { body: true }); }
+}
 
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-final');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        // Outer circle
-        const outer = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        outer.setAttribute('cx', this.width / 2);
-        outer.setAttribute('cy', this.height / 2);
-        outer.setAttribute('r', this.width / 2 - 2);
-        outer.setAttribute('fill', 'white');
-        outer.setAttribute('stroke', this.style.stroke);
-        outer.setAttribute('stroke-width', '2');
-        this.element.appendChild(outer);
-
-        // Inner circle
-        const inner = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        inner.setAttribute('cx', this.width / 2);
-        inner.setAttribute('cy', this.height / 2);
-        inner.setAttribute('r', this.width / 2 - 6);
-        inner.setAttribute('fill', '#333333');
-        this.element.appendChild(inner);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const r = Math.min(this.width, this.height) / 2;
-
-        const outer = this.element.querySelector('circle:first-child');
-        if (outer) {
-            outer.setAttribute('cx', this.width / 2);
-            outer.setAttribute('cy', this.height / 2);
-            outer.setAttribute('r', r - 2);
-        }
-
-        const inner = this.element.querySelector('circle:last-child');
-        if (inner) {
-            inner.setAttribute('cx', this.width / 2);
-            inner.setAttribute('cy', this.height / 2);
-            inner.setAttribute('r', r - 6);
-        }
+export class HistoryState extends Pseudostate {
+    static type = 'history';
+    static label = 'History';
+    static shortcut = 'Y';
+    static properties = { deep: false };
+    static editors = [{ key: 'deep', label: 'Deep history', type: 'checkbox' }];
+    draw(pen, w, h) {
+        pen.ellipse(w / 2, h / 2, w / 2, h / 2, { body: true });
+        pen.text(this.properties.deep ? 'H*' : 'H', w / 2, h / 2, { weight: 700, size: 14 });
+        if (pen.icon) pen.path(`M ${w * 0.36} ${h * 0.28} V ${h * 0.72} M ${w * 0.64} ${h * 0.28} V ${h * 0.72} M ${w * 0.36} ${h / 2} H ${w * 0.64}`, { fill: 'none' });
     }
 }
 
-/**
- * State Shape (rounded rectangle with optional compartments)
- */
+export class ForkJoinBar extends Pseudostate {
+    static type = 'forkjoin';
+    static label = 'Fork/Join';
+    static shortcut = 'J';
+    static width = 8;
+    static height = 80;
+    static minWidth = 6;
+    static minHeight = 6;
+    static outline = 'rect';
+    draw(pen, w, h) { pen.rect(0, 0, w, h, { fill: 'ink', rx: 2, body: true }); }
+}
+
 export class StateShape extends Shape {
-    constructor(options = {}) {
-        super({
-            ...options,
-            type: 'state',
-            width: options.width || 120,
-            height: options.height || 60
-        });
-        this.properties.name = options.name || 'State';
-        this.properties.entryAction = options.entryAction || '';
-        this.properties.exitAction = options.exitAction || '';
-        this.properties.doActivity = options.doActivity || '';
+    static type = 'state';
+    static label = 'State';
+    static shortcut = 'S';
+    static width = 120;
+    static height = 60;
+    static minWidth = 60;
+    static minHeight = 36;
+    static properties = { name: 'State', entryAction: '', doActivity: '', exitAction: '' };
+    static editors = [
+        { key: 'name', label: 'Name', type: 'text' },
+        { key: 'entryAction', label: 'Entry action', type: 'text' },
+        { key: 'doActivity', label: 'Do activity', type: 'text' },
+        { key: 'exitAction', label: 'Exit action', type: 'text' }
+    ];
+
+    #actions() {
+        const { entryAction, doActivity, exitAction } = this.properties;
+        return [['entry', entryAction], ['do', doActivity], ['exit', exitAction]]
+            .filter(([, value]) => value).map(([label, value]) => `${label} / ${value}`);
     }
 
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-state');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        // Rounded rectangle
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        rect.setAttribute('class', 'shape__body');
-        rect.setAttribute('width', this.width);
-        rect.setAttribute('height', this.height);
-        rect.setAttribute('rx', '12');
-        rect.setAttribute('fill', this.style.fill);
-        rect.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(rect);
-
-        // State name
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('class', 'shape__text');
-        text.setAttribute('x', this.width / 2);
-        text.setAttribute('y', this.height / 2);
-        text.setAttribute('text-anchor', 'middle');
-        text.setAttribute('dominant-baseline', 'middle');
-        text.setAttribute('font-weight', 'bold');
-        text.textContent = this.properties.name;
-        this.element.appendChild(text);
-
-        // Add internal actions if present
-        if (this.properties.entryAction || this.properties.exitAction || this.properties.doActivity) {
-            const divider = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-            divider.setAttribute('x1', 0);
-            divider.setAttribute('y1', 30);
-            divider.setAttribute('x2', this.width);
-            divider.setAttribute('y2', 30);
-            divider.setAttribute('stroke', this.style.stroke);
-            this.element.appendChild(divider);
-        }
-
-        this.renderConnectionPoints(this.element);
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = this.element.querySelector('.shape__body');
-        if (rect) {
-            rect.setAttribute('width', this.width);
-            rect.setAttribute('height', this.height);
-            rect.setAttribute('fill', this.style.fill);
-            rect.setAttribute('stroke', this.style.stroke);
-        }
-
-        const text = this.element.querySelector('.shape__text');
-        if (text) {
-            text.setAttribute('x', this.width / 2);
-            text.setAttribute('y', this.height / 2);
-            text.textContent = this.properties.name;
-        }
-
-        const divider = this.element.querySelector('line');
-        if (divider) {
-            divider.setAttribute('x2', this.width);
-        }
-
-        // Update connection points
-        const cpTop = this.element.querySelector('.connection-point--top');
-        if (cpTop) cpTop.setAttribute('cx', this.width / 2);
-
-        const cpRight = this.element.querySelector('.connection-point--right');
-        if (cpRight) {
-            cpRight.setAttribute('cx', this.width);
-            cpRight.setAttribute('cy', this.height / 2);
-        }
-
-        const cpBottom = this.element.querySelector('.connection-point--bottom');
-        if (cpBottom) {
-            cpBottom.setAttribute('cx', this.width / 2);
-            cpBottom.setAttribute('cy', this.height);
-        }
-
-        const cpLeft = this.element.querySelector('.connection-point--left');
-        if (cpLeft) cpLeft.setAttribute('cy', this.height / 2);
-    }
-}
-
-/**
- * Composite State
- */
-export class CompositeState extends Shape {
-    constructor(options = {}) {
-        super({
-            ...options,
-            type: 'composite',
-            width: options.width || 200,
-            height: options.height || 150
-        });
-        this.properties.name = options.name || 'Composite State';
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-composite');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        rect.setAttribute('class', 'shape__body');
-        rect.setAttribute('width', this.width);
-        rect.setAttribute('height', this.height);
-        rect.setAttribute('rx', '12');
-        rect.setAttribute('fill', this.style.fill);
-        rect.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(rect);
-
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('x', 10);
-        text.setAttribute('y', 20);
-        text.setAttribute('font-weight', 'bold');
-        text.textContent = this.properties.name;
-        this.element.appendChild(text);
-
-        const divider = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-        divider.setAttribute('x1', 0);
-        divider.setAttribute('y1', 30);
-        divider.setAttribute('x2', this.width);
-        divider.setAttribute('y2', 30);
-        divider.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(divider);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = this.element.querySelector('.shape__body');
-        if (rect) {
-            rect.setAttribute('width', this.width);
-            rect.setAttribute('height', this.height);
-            rect.setAttribute('fill', this.style.fill);
-            rect.setAttribute('stroke', this.style.stroke);
-        }
-
-        const divider = this.element.querySelector('line');
-        if (divider) {
-            divider.setAttribute('x2', this.width);
-        }
-
-        // Text position is fixed at 10, 20
-        const text = this.element.querySelector('text');
-        if (text) {
-            text.textContent = this.properties.name;
-        }
-    }
-}
-
-/**
- * Choice Pseudostate (diamond)
- */
-export class ChoiceState extends Shape {
-    constructor(options = {}) {
-        super({
-            ...options,
-            type: 'choice',
-            width: options.width || 40,
-            height: options.height || 40
-        });
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-choice');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const diamond = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-        const cx = this.width / 2;
-        const cy = this.height / 2;
-        diamond.setAttribute('points', `${cx},2 ${this.width - 2},${cy} ${cx},${this.height - 2} 2,${cy}`);
-        diamond.setAttribute('fill', this.style.fill);
-        diamond.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(diamond);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const diamond = this.element.querySelector('polygon');
-        if (diamond) {
-            const cx = this.width / 2;
-            const cy = this.height / 2;
-            diamond.setAttribute('points', `${cx},2 ${this.width - 2},${cy} ${cx},${this.height - 2} 2,${cy}`);
-            diamond.setAttribute('fill', this.style.fill);
-            diamond.setAttribute('stroke', this.style.stroke);
-        }
-    }
-}
-
-/**
- * Fork/Join Bar
- */
-export class ForkJoinBar extends Shape {
-    constructor(options = {}) {
-        super({
-            ...options,
-            type: 'forkjoin',
-            width: options.width || 8,
-            height: options.height || 80
-        });
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-forkjoin');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        rect.setAttribute('width', this.width);
-        rect.setAttribute('height', this.height);
-        rect.setAttribute('rx', '3');
-        rect.setAttribute('fill', '#333333');
-        this.element.appendChild(rect);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = this.element.querySelector('rect');
-        if (rect) {
-            rect.setAttribute('width', this.width);
-            rect.setAttribute('height', this.height);
-        }
-    }
-}
-
-/**
- * History State (H in circle)
- */
-export class HistoryState extends Shape {
-    constructor(options = {}) {
-        super({
-            ...options,
-            type: 'history',
-            width: options.width || 30,
-            height: options.height || 30
-        });
-        this.properties.deep = options.deep || false;
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-history');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        circle.setAttribute('cx', this.width / 2);
-        circle.setAttribute('cy', this.height / 2);
-        circle.setAttribute('r', this.width / 2 - 2);
-        circle.setAttribute('fill', this.style.fill);
-        circle.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(circle);
-
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('x', this.width / 2);
-        text.setAttribute('y', this.height / 2);
-        text.setAttribute('text-anchor', 'middle');
-        text.setAttribute('dominant-baseline', 'middle');
-        text.setAttribute('font-weight', 'bold');
-        text.textContent = this.properties.deep ? 'H*' : 'H';
-        this.element.appendChild(text);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const circle = this.element.querySelector('circle');
-        if (circle) {
-            circle.setAttribute('cx', this.width / 2);
-            circle.setAttribute('cy', this.height / 2);
-            circle.setAttribute('r', Math.min(this.width, this.height) / 2 - 2);
-        }
-
-        const text = this.element.querySelector('text');
-        if (text) {
-            text.setAttribute('x', this.width / 2);
-            text.setAttribute('y', this.height / 2);
-        }
-    }
-}
-
-/**
- * State Diagram Plugin
- */
-export class StatePlugin extends DiagramPlugin {
-    get id() { return 'state'; }
-    get name() { return 'State Diagram'; }
-    get icon() { return 'state-icon'; }
-    get color() { return '#8B5CF6'; }
-
-    getShapeTools() {
-        return [
-            new ToolDefinition({
-                id: 'initial',
-                name: 'Initial State',
-                icon: `<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="8"/></svg>`,
-                type: 'shape'
-            }),
-            new ToolDefinition({
-                id: 'final',
-                name: 'Final State',
-                icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5" fill="currentColor"/></svg>`,
-                type: 'shape'
-            }),
-            new ToolDefinition({
-                id: 'state',
-                name: 'State',
-                icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="18" height="12" rx="4"/></svg>`,
-                type: 'shape'
-            }),
-            new ToolDefinition({
-                id: 'composite',
-                name: 'Composite State',
-                icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="4"/><line x1="2" y1="10" x2="22" y2="10"/></svg>`,
-                type: 'shape'
-            }),
-            new ToolDefinition({
-                id: 'choice',
-                name: 'Choice',
-                icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12,3 21,12 12,21 3,12"/></svg>`,
-                type: 'shape'
-            }),
-            new ToolDefinition({
-                id: 'forkjoin',
-                name: 'Fork/Join',
-                icon: `<svg viewBox="0 0 24 24" fill="currentColor"><rect x="10" y="3" width="4" height="18" rx="1"/></svg>`,
-                type: 'shape'
-            }),
-            new ToolDefinition({
-                id: 'history',
-                name: 'History',
-                icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><text x="12" y="16" text-anchor="middle" font-size="10" fill="currentColor">H</text></svg>`,
-                type: 'shape'
-            })
-        ];
-    }
-
-    getConnectorTools() {
-        return [
-            new ToolDefinition({
-                id: 'transition',
-                name: 'Transition',
-                icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="18" y2="12"/><polygon points="21,12 15,8 15,16" fill="currentColor"/></svg>`,
-                type: 'connector'
-            }),
-            new ToolDefinition({
-                id: 'selfTransition',
-                name: 'Self Transition',
-                icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 6 L18 6 L18 12 L12 12"/><polygon points="12,12 15,9 15,15" fill="currentColor"/></svg>`,
-                type: 'connector'
-            })
-        ];
-    }
-
-    getShapeDefinitions() {
+    measureContent() {
+        const actions = this.#actions();
         return {
-            'initial': new ShapeDefinition({ type: 'initial', name: 'Initial', defaultWidth: 30, defaultHeight: 30 }),
-            'final': new ShapeDefinition({ type: 'final', name: 'Final', defaultWidth: 30, defaultHeight: 30 }),
-            'state': new ShapeDefinition({ type: 'state', name: 'State', defaultWidth: 120, defaultHeight: 60 }),
-            'composite': new ShapeDefinition({ type: 'composite', name: 'Composite', defaultWidth: 200, defaultHeight: 150 }),
-            'choice': new ShapeDefinition({ type: 'choice', name: 'Choice', defaultWidth: 40, defaultHeight: 40 }),
-            'forkjoin': new ShapeDefinition({ type: 'forkjoin', name: 'Fork/Join', defaultWidth: 8, defaultHeight: 80 }),
-            'history': new ShapeDefinition({ type: 'history', name: 'History', defaultWidth: 30, defaultHeight: 30 })
+            width: Math.max(0, ...actions.map(a => textWidth(a, 12) + 24)),
+            height: this.titleHeight(this.baseWidth - 16) + 14 + (actions.length ? actions.length * 17 + 10 : 0)
         };
     }
 
-    getConnectorTypes() {
+    draw(pen, w, h) {
+        const actions = this.#actions();
+        pen.rect(0, 0, w, h, { rx: 14, body: true });
+        if (!actions.length) {
+            this.drawTitle(pen, w, h / 2);
+            return;
+        }
+        const top = this.titleHeight(w - 16) + 14;
+        this.drawTitle(pen, w, top / 2);
+        pen.line(0, top, w, top, { width: 1 });
+        actions.forEach((a, i) => pen.text(a, 12, top + 13 + i * 17, { size: 12, anchor: 'start' }));
+    }
+
+    getTextTarget() {
+        const height = this.#actions().length ? 34 : this.height;
+        return { key: 'name', box: { x: 0, y: 0, width: this.width, height } };
+    }
+}
+
+export class CompositeState extends Shape {
+    static type = 'composite';
+    static label = 'Composite State';
+    static shortcut = 'M';
+    static width = 240;
+    static height = 180;
+    static minWidth = 100;
+    static minHeight = 70;
+    static container = true;
+    static properties = { name: 'Composite State' };
+
+    draw(pen, w, h) {
+        const top = pen.icon ? h * 0.25 : 30;
+        pen.rect(0, 0, w, h, { rx: 14, body: true });
+        pen.line(0, top, w, top, { width: 1 });
+        this.drawTitle(pen, w, 15);
+    }
+
+    getTextTarget() { return { key: 'name', box: { x: 0, y: 0, width: this.width, height: 30 } }; }
+}
+
+/** Flow rules shared by state and activity diagrams */
+export function checkFlow(source, target, initial, final) {
+    if (target.type === initial) return 'Nothing can lead into the initial node.';
+    if (source.type === final) return 'Nothing can leave the final node.';
+    return null;
+}
+
+export class StatePlugin extends DiagramPlugin {
+    get id() { return 'state'; }
+    get name() { return 'State Diagram'; }
+
+    get shapes() {
+        return [InitialState, StateShape, CompositeState, ChoiceState, ForkJoinBar, HistoryState, FinalState];
+    }
+
+    get connectors() {
         return [
-            new ConnectorDefinition({ type: 'transition', name: 'Transition', lineStyle: 'solid', targetArrow: 'filled' }),
-            new ConnectorDefinition({ type: 'selfTransition', name: 'Self Transition', lineStyle: 'solid', targetArrow: 'filled' })
+            { type: 'transition', label: 'Transition', shortcut: 'R', targetArrow: 'filled' },
+            { type: 'selfTransition', label: 'Self Transition', shortcut: 'L', targetArrow: 'filled', self: true }
         ];
     }
 
-    getPropertyEditors(element) {
-        if (element.type === 'state') {
-            return [
-                { key: 'name', label: 'State Name', type: 'text' },
-                { key: 'entryAction', label: 'Entry Action', type: 'text' },
-                { key: 'exitAction', label: 'Exit Action', type: 'text' },
-                { key: 'doActivity', label: 'Do Activity', type: 'text' }
-            ];
+    checkRules(source, target) {
+        if (source === target && !['state', 'composite'].includes(source.type)) {
+            return 'Only states can have a self transition.';
         }
-        return [];
+        return checkFlow(source, target, 'initial', 'final');
     }
-
-    onActivate() { console.log('State Diagram plugin activated'); }
-    onDeactivate() { console.log('State Diagram plugin deactivated'); }
 }
-
-// Register shapes
-ShapeFactory.register('initial', InitialState, { width: 30, height: 30 });
-ShapeFactory.register('final', FinalState, { width: 30, height: 30 });
-ShapeFactory.register('state', StateShape, { width: 120, height: 60 });
-ShapeFactory.register('composite', CompositeState, { width: 200, height: 150 });
-ShapeFactory.register('choice', ChoiceState, { width: 40, height: 40 });
-ShapeFactory.register('forkjoin', ForkJoinBar, { width: 8, height: 80 });
-ShapeFactory.register('history', HistoryState, { width: 30, height: 30 });

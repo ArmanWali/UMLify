@@ -1,281 +1,132 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>UMLify - UML Diagram Maker</title>
-    <meta name="description" content="Create professional UML diagrams with an intuitive drag-and-drop interface. Support for Sequence, Class, Use Case, State, Activity, ERD, Component, and Package diagrams.">
-    
-    <!-- Google Fonts - Inter -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-    
-    <!-- Stylesheets -->
-    <link rel="stylesheet" href="styles/main.css">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>UMLify</title>
+    <meta name="description" content="Free UML diagram editor in the browser: sequence, class, use case, state, activity, ER, component and package diagrams.">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='20' height='20' rx='5' fill='%230B62E4'/%3E%3Cpath d='M7 7h10v10H7zM7 10.5h10' fill='none' stroke='white' stroke-width='1.6'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="styles/base.css">
     <link rel="stylesheet" href="styles/layout.css">
-    <link rel="stylesheet" href="styles/toolbar.css">
     <link rel="stylesheet" href="styles/canvas.css">
-    <link rel="stylesheet" href="styles/properties.css">
-    <link rel="stylesheet" href="styles/shapes.css">
+    <script>
+        // Before first paint, so the page never flashes the wrong theme
+        try {
+            document.documentElement.dataset.theme = localStorage.getItem('umlify-theme')
+                || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        } catch (e) { /* storage blocked: stay light */ }
+    </script>
+    <script type="module" src="src/main.js"></script>
 </head>
 <body>
-    <div id="app">
-        <!-- Header -->
-        <header class="header">
-            <div class="header__brand">
-                <svg class="header__logo" width="32" height="32" viewBox="0 0 32 32" fill="none">
-                    <rect x="2" y="2" width="28" height="28" rx="6" stroke="currentColor" stroke-width="2"/>
-                    <path d="M8 12h16M8 16h12M8 20h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-                </svg>
-                <h1 class="header__title">UMLify</h1>
-            </div>
-            
-            <nav class="header__tabs" id="diagram-tabs">
-                <button class="tab tab--active" data-diagram="sequence">Sequence</button>
-                <button class="tab" data-diagram="class">Class</button>
-                <button class="tab" data-diagram="usecase">Use Case</button>
-                <button class="tab" data-diagram="state">State</button>
-                <button class="tab" data-diagram="activity">Activity</button>
-                <button class="tab" data-diagram="erd">ERD</button>
-                <button class="tab" data-diagram="component">Component</button>
-                <button class="tab" data-diagram="package">Package</button>
-            </nav>
-            
-            <div class="header__actions">
-                <button class="btn btn--icon" id="btn-undo" title="Undo (Ctrl+Z)">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M3 10h10a5 5 0 0 1 5 5v2"/>
-                        <polyline points="3 10 7 6 3 10 7 14"/>
-                    </svg>
-                </button>
-                <button class="btn btn--icon" id="btn-redo" title="Redo (Ctrl+Y)">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M21 10H11a5 5 0 0 0-5 5v2"/>
-                        <polyline points="21 10 17 6 21 10 17 14"/>
-                    </svg>
-                </button>
-                <div class="header__divider"></div>
-                <button class="btn btn--secondary" id="btn-export">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                        <polyline points="17 8 12 3 7 8"/>
-                        <line x1="12" y1="3" x2="12" y2="15"/>
-                    </svg>
-                    Export
-                </button>
-                <button class="btn btn--primary" id="btn-save">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
-                        <polyline points="17 21 17 13 7 13 7 21"/>
-                        <polyline points="7 3 7 8 15 8"/>
-                    </svg>
-                    Save
-                </button>
-            </div>
-        </header>
-        
-        <!-- Main Content -->
-        <main class="main">
-            <!-- Toolbar -->
-            <aside class="toolbar" id="toolbar">
-                <div class="toolbar__section">
-                    <div class="toolbar__title">Tools</div>
-                    <div class="toolbar__group">
-                        <button class="tool tool--active" data-tool="select" title="Select (V)">
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/>
-                            </svg>
-                        </button>
-                        <button class="tool" data-tool="pan" title="Pan (H)">
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"/>
-                                <path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"/>
-                                <path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/>
-                                <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>
-                            </svg>
-                        </button>
-                        <button class="tool" data-tool="delete" title="Delete (Del)">
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <polyline points="3 6 5 6 21 6"/>
-                                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-                            </svg>
-                        </button>
-                    </div>
-                </div>
-                
-                <div class="toolbar__divider"></div>
-                
-                <div class="toolbar__section" id="diagram-tools">
-                    <div class="toolbar__title">Shapes</div>
-                    <div class="toolbar__group" id="shape-tools">
-                        <!-- Dynamically populated based on diagram type -->
-                    </div>
-                    
-                    <div class="toolbar__title">Connectors</div>
-                    <div class="toolbar__group" id="connector-tools">
-                        <!-- Dynamically populated based on diagram type -->
-                    </div>
-                </div>
-            </aside>
-            
-            <!-- Canvas Container -->
-            <div class="canvas-container" id="canvas-container">
-                <svg id="canvas" class="canvas">
-                    <defs>
-                        <!-- Grid pattern -->
-                        <pattern id="grid-small" width="20" height="20" patternUnits="userSpaceOnUse">
-                            <circle cx="10" cy="10" r="0.5" fill="#E0E0E0"/>
-                        </pattern>
-                        <pattern id="grid-large" width="100" height="100" patternUnits="userSpaceOnUse">
-                            <rect width="100" height="100" fill="url(#grid-small)"/>
-                            <circle cx="0" cy="0" r="1" fill="#BDBDBD"/>
-                            <circle cx="100" cy="0" r="1" fill="#BDBDBD"/>
-                            <circle cx="0" cy="100" r="1" fill="#BDBDBD"/>
-                            <circle cx="100" cy="100" r="1" fill="#BDBDBD"/>
-                        </pattern>
-                        
-                        <!-- Arrow markers -->
-                        <marker id="arrow-filled" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                            <path d="M 0 0 L 10 5 L 0 10 z" fill="#333"/>
-                        </marker>
-                        <marker id="arrow-open" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                            <path d="M 0 0 L 10 5 L 0 10" fill="none" stroke="#333" stroke-width="1.5"/>
-                        </marker>
-                        <marker id="arrow-diamond" viewBox="0 0 16 10" refX="15" refY="5" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
-                            <path d="M 0 5 L 8 0 L 16 5 L 8 10 z" fill="#fff" stroke="#333" stroke-width="1"/>
-                        </marker>
-                        <marker id="arrow-diamond-filled" viewBox="0 0 16 10" refX="15" refY="5" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
-                            <path d="M 0 5 L 8 0 L 16 5 L 8 10 z" fill="#333"/>
-                        </marker>
-                        <marker id="arrow-triangle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-                            <path d="M 0 0 L 10 5 L 0 10 z" fill="#fff" stroke="#333" stroke-width="1"/>
-                        </marker>
-                    </defs>
-                    
-                    <!-- Grid layer -->
-                    <g id="grid-layer">
-                        <rect width="10000" height="10000" x="-5000" y="-5000" fill="url(#grid-large)"/>
-                    </g>
-                    
-                    <!-- Connections layer (below shapes) -->
-                    <g id="connection-layer"></g>
-                    
-                    <!-- Shapes layer -->
-                    <g id="shape-layer"></g>
-                    
-                    <!-- Interaction layer (selection, previews) -->
-                    <g id="interaction-layer"></g>
-                </svg>
-                
-                <!-- Zoom controls -->
-                <div class="zoom-controls">
-                    <button class="zoom-btn" id="zoom-out" title="Zoom Out">−</button>
-                    <span class="zoom-level" id="zoom-level">100%</span>
-                    <button class="zoom-btn" id="zoom-in" title="Zoom In">+</button>
-                    <button class="zoom-btn" id="zoom-fit" title="Fit to Screen">⊡</button>
-                </div>
-                
-                <!-- Connection preview (hidden by default) -->
-                <div class="connection-preview" id="connection-preview" style="display: none;">
-                    Click on target element to connect
+    <header class="header">
+        <div class="brand">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5"/><path d="M7 7h10v10H7zM7 10.5h10"/></svg>
+            <h1>UMLify</h1>
+        </div>
+        <input id="diagram-name" type="text" spellcheck="false" autocomplete="off" aria-label="Project name" title="Project name, used for file names">
+        <span id="save-status" role="status"></span>
+
+        <div class="header__actions">
+            <button type="button" class="icon-btn" id="btn-undo" data-action="undo" title="Undo" aria-label="Undo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+            <button type="button" class="icon-btn" id="btn-redo" data-action="redo" title="Redo" aria-label="Redo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
+            <span class="divider"></span>
+            <button type="button" class="icon-btn" data-action="arrange" title="Arrange automatically" aria-label="Arrange automatically"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-4h12v4"/></svg></button>
+            <button type="button" class="icon-btn" data-action="theme" title="Dark theme" aria-label="Dark theme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button>
+            <button type="button" class="icon-btn" data-action="help" title="Shortcuts and help" aria-label="Shortcuts and help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .8-1 1.7M12 17h.01"/></svg></button>
+            <button type="button" class="icon-btn" data-action="panel" title="Show or hide properties" aria-label="Show or hide properties"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+            <span class="divider"></span>
+            <button type="button" class="btn btn--plain" data-action="new" title="Clear this diagram"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/></svg><span>New</span></button>
+            <button type="button" class="btn btn--plain" data-action="open" title="Open a .uml.json file"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Open</span></button>
+            <input type="file" id="file-open" accept=".json,application/json" hidden>
+            <div id="export">
+                <button type="button" class="btn" id="btn-export" aria-haspopup="true" aria-expanded="false" title="Export this diagram"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M8 8l4-4 4 4M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg><span>Export</span></button>
+                <div class="menu" id="export-menu" role="menu" hidden>
+                    <button type="button" class="menu__item" role="menuitem" data-export="png"><span>PNG image</span></button>
+                    <button type="button" class="menu__item" role="menuitem" data-export="svg"><span>SVG vector</span></button>
+                    <button type="button" class="menu__item" role="menuitem" data-export="pdf"><span>PDF document</span></button>
                 </div>
             </div>
-            
-            <!-- Properties Panel -->
-            <aside class="properties" id="properties-panel">
-                <div class="properties__header">
-                    <h2 class="properties__title">Properties</h2>
-                    <button class="btn btn--icon btn--sm" id="btn-collapse-properties" title="Collapse">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <polyline points="9 18 15 12 9 6"/>
-                        </svg>
-                    </button>
-                </div>
-                
-                <div class="properties__content" id="properties-content">
-                    <div class="properties__empty">
-                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#CCC" stroke-width="1.5">
-                            <rect x="3" y="3" width="18" height="18" rx="2"/>
-                            <line x1="9" y1="9" x2="15" y2="15"/>
-                            <line x1="15" y1="9" x2="9" y2="15"/>
-                        </svg>
-                        <p>Select an element to view its properties</p>
-                    </div>
-                    
-                    <!-- Dynamic properties form (shown when element selected) -->
-                    <form class="properties__form" id="properties-form" style="display: none;">
-                        <div class="form-group">
-                            <label class="form-label" for="prop-name">Name</label>
-                            <input type="text" class="form-input" id="prop-name" placeholder="Enter name...">
-                        </div>
-                        
-                        <div class="form-group">
-                            <label class="form-label" for="prop-stereotype">Stereotype</label>
-                            <input type="text" class="form-input" id="prop-stereotype" placeholder="<<stereotype>>">
-                        </div>
-                        
-                        <div class="form-divider"></div>
-                        
-                        <div class="form-group">
-                            <label class="form-label">Position</label>
-                            <div class="form-row">
-                                <div class="form-col">
-                                    <label class="form-label form-label--sm">X</label>
-                                    <input type="number" class="form-input" id="prop-x">
-                                </div>
-                                <div class="form-col">
-                                    <label class="form-label form-label--sm">Y</label>
-                                    <input type="number" class="form-input" id="prop-y">
-                                </div>
-                            </div>
-                        </div>
-                        
-                        <div class="form-group">
-                            <label class="form-label">Size</label>
-                            <div class="form-row">
-                                <div class="form-col">
-                                    <label class="form-label form-label--sm">W</label>
-                                    <input type="number" class="form-input" id="prop-width">
-                                </div>
-                                <div class="form-col">
-                                    <label class="form-label form-label--sm">H</label>
-                                    <input type="number" class="form-input" id="prop-height">
-                                </div>
-                            </div>
-                        </div>
-                        
-                        <div class="form-divider"></div>
-                        
-                        <div class="form-group">
-                            <label class="form-label">Style</label>
-                            <div class="form-row">
-                                <div class="form-col">
-                                    <label class="form-label form-label--sm">Fill</label>
-                                    <input type="color" class="form-color" id="prop-fill" value="#FFFFFF">
-                                </div>
-                                <div class="form-col">
-                                    <label class="form-label form-label--sm">Stroke</label>
-                                    <input type="color" class="form-color" id="prop-stroke" value="#333333">
-                                </div>
-                            </div>
-                        </div>
-                    </form>
-                </div>
-            </aside>
-        </main>
-        
-        <!-- Status Bar -->
-        <footer class="statusbar">
-            <span class="statusbar__item" id="status-mode">Mode: Sequence Diagram</span>
-            <span class="statusbar__item" id="status-tool">Tool: Select</span>
-            <span class="statusbar__item" id="status-selection">No selection</span>
-            <span class="statusbar__spacer"></span>
-            <span class="statusbar__item" id="status-position">X: 0, Y: 0</span>
-        </footer>
-    </div>
-    
-    <!-- Scripts (ES Modules) -->
-    <script type="module" src="src/main.js"></script>
+            <button type="button" class="btn btn--primary" data-action="save" title="Download all diagrams as one file"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg><span>Save</span></button>
+        </div>
+    </header>
+
+    <nav class="tabs" id="diagram-tabs" role="tablist" aria-label="Diagram type"></nav>
+
+    <main class="main">
+        <aside class="toolbox" id="toolbox" aria-label="Tools">
+            <div class="toolbox__modes">
+                <button type="button" class="tool tool--mode" data-tool="select" title="Select (V)" aria-label="Select"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 3 14 8-6.5 1.8L9.5 19z"/></svg></button>
+                <button type="button" class="tool tool--mode" data-tool="pan" title="Pan (H)" aria-label="Pan"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></svg></button>
+                <button type="button" class="tool tool--mode" data-tool="delete" title="Delete by clicking" aria-label="Delete by clicking"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg></button>
+            </div>
+            <h2>Shapes</h2>
+            <div class="toolbox__shapes" id="shape-tools"></div>
+            <h2>Connectors</h2>
+            <div class="toolbox__connectors" id="connector-tools"></div>
+        </aside>
+
+        <div class="stage">
+            <svg id="canvas" class="canvas" role="application" aria-label="Diagram canvas">
+                <defs>
+                    <pattern id="grid-dots" width="20" height="20" patternUnits="userSpaceOnUse" x="-10" y="-10"><circle cx="10" cy="10" r="1"/></pattern>
+                </defs>
+                <rect id="grid" fill="url(#grid-dots)"/>
+                <g id="container-layer"></g>
+                <g id="connection-layer"></g>
+                <g id="shape-layer"></g>
+                <g id="interaction-layer"></g>
+            </svg>
+
+            <div class="empty-state" id="empty-state" hidden>
+                <h2 id="empty-title"></h2>
+                <p class="for-mouse">Drag a shape from the left onto the canvas, or start from a finished example.</p>
+                <p class="for-touch">Tap a shape below, then tap the canvas, or start from a finished example.</p>
+                <button type="button" class="btn btn--primary" data-action="example">Load an example</button>
+            </div>
+
+            <p class="canvas-hint" id="canvas-hint" role="status" hidden></p>
+
+            <div class="zoom" role="group" aria-label="Zoom">
+                <button type="button" class="icon-btn" data-action="zoomOut" title="Zoom out" aria-label="Zoom out"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+                <button type="button" class="zoom__level" id="zoom-level" data-action="zoomReset" title="Back to 100%">100%</button>
+                <button type="button" class="icon-btn" data-action="zoomIn" title="Zoom in" aria-label="Zoom in"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
+                <button type="button" class="icon-btn" data-action="fit" title="Fit to screen" aria-label="Fit to screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+            </div>
+        </div>
+
+        <aside class="panel" aria-label="Properties">
+            <div class="panel__head">
+                <h2 id="properties-title">Properties</h2>
+                <button type="button" class="icon-btn" data-action="panel" title="Hide properties" aria-label="Hide properties"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+            </div>
+            <form id="properties-form" autocomplete="off"></form>
+        </aside>
+    </main>
+
+    <dialog class="help" id="help" aria-labelledby="help-title">
+        <form method="dialog">
+            <div class="help__head">
+                <h2 id="help-title">Shortcuts</h2>
+                <button class="icon-btn" title="Close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+            </div>
+            <dl>
+                <div><dt>Undo / redo</dt><dd><kbd>Ctrl Z</kbd> <kbd>Ctrl Y</kbd></dd></div>
+                <div><dt>Copy, cut, paste</dt><dd><kbd>Ctrl C</kbd> <kbd>Ctrl X</kbd> <kbd>Ctrl V</kbd></dd></div>
+                <div><dt>Duplicate</dt><dd><kbd>Ctrl D</kbd></dd></div>
+                <div><dt>Select all</dt><dd><kbd>Ctrl A</kbd></dd></div>
+                <div><dt>Delete</dt><dd><kbd>Delete</kbd></dd></div>
+                <div><dt>Edit text</dt><dd><kbd>Enter</kbd> or double-click</dd></div>
+                <div><dt>Nudge (20px with Shift)</dt><dd><kbd>Arrows</kbd></dd></div>
+                <div><dt>Cancel, deselect</dt><dd><kbd>Esc</kbd></dd></div>
+                <div><dt>Select / pan tool</dt><dd><kbd>V</kbd> <kbd>H</kbd></dd></div>
+                <div><dt>Pan</dt><dd><kbd>Space</kbd> + drag, or scroll</dd></div>
+                <div><dt>Zoom</dt><dd><kbd>Ctrl</kbd> + scroll, or <kbd>+</kbd> <kbd>-</kbd></dd></div>
+                <div><dt>100% / fit to screen</dt><dd><kbd>0</kbd> <kbd>1</kbd></dd></div>
+                <div><dt>Save, open, export</dt><dd><kbd>Ctrl S</kbd> <kbd>Ctrl O</kbd> <kbd>Ctrl E</kbd></dd></div>
+            </dl>
+            <p class="hint">Most shapes and connectors also have a letter shortcut. Hover over a tool to see it.</p>
+        </form>
+    </dialog>
 </body>
 </html>

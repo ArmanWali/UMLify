@@ -1,313 +1,274 @@
 /**
- * SVGCanvas - Canvas component for rendering and interaction
+ * SVGCanvas - the view: layers, pan and zoom, and pointer input.
+ *
+ * Mouse, pen and touch all arrive as pointer events and leave as CANVAS_*
+ * events in canvas coordinates. Moves are delivered at most once per frame.
+ * Two fingers always pan and zoom.
  */
 
 import { EventBus, Events } from '../core/EventBus.js';
 import { Point, clamp } from '../utils/geometry.js';
 
+const MIN_ZOOM = 0.1;
+const MAX_ZOOM = 4;
+
+export const isMac = /mac|iphone|ipad/i.test(navigator.platform);
+
+/** Whether the user is typing, so single-key shortcuts must not fire */
+export function isTyping(target) {
+    return target instanceof Element && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+}
+
 export class SVGCanvas {
-    constructor(containerSelector, svgSelector) {
-        this.container = document.querySelector(containerSelector);
-        this.svg = document.querySelector(svgSelector);
+    constructor(svg) {
+        this.svg = svg;
+        this.containerLayer = svg.querySelector('#container-layer');
+        this.connectionLayer = svg.querySelector('#connection-layer');
+        this.shapeLayer = svg.querySelector('#shape-layer');
+        this.interactionLayer = svg.querySelector('#interaction-layer');
+        this.grid = svg.querySelector('#grid');
 
-        if (!this.container || !this.svg) {
-            throw new Error('Canvas container or SVG not found');
-        }
-
-        // Layers
-        this.gridLayer = this.svg.querySelector('#grid-layer');
-        this.connectionLayer = this.svg.querySelector('#connection-layer');
-        this.shapeLayer = this.svg.querySelector('#shape-layer');
-        this.interactionLayer = this.svg.querySelector('#interaction-layer');
-
-        // Viewport state
-        this.viewBox = { x: 0, y: 0, width: 2000, height: 2000 };
-        this.zoom = 1;
-        this.minZoom = 0.1;
-        this.maxZoom = 3;
-
-        // Interaction state
-        this.isPanning = false;
-        this.panStart = null;
-        this.lastMousePosition = new Point(0, 0);
-
+        this.view = { x: 0, y: 0, zoom: 1 };
+        this.rect = svg.getBoundingClientRect();
         this.eventBus = EventBus.getInstance();
 
-        this.init();
+        this.tool = 'select';
+        this.spaceHeld = false;
+        this.pointers = new Map(); // pointerId -> last client position
+        this.mode = null; // 'press' | 'pan' | 'pinch'
+        this.pendingMove = null;
+        this.frame = 0;
+
+        this.#listen();
+        this.#applyView();
     }
 
-    init() {
-        this.updateViewBox();
-        this.setupEventListeners();
-        this.updateZoomDisplay();
+    // ------------------------------------------------------------ input
+
+    #listen() {
+        this.svg.addEventListener('pointerdown', e => this.#down(e));
+        // Another finger anywhere else (a panel, the toolbox) also interrupts a drag
+        window.addEventListener('pointerdown', e => {
+            if (!this.svg.contains(e.target) && this.pointers.size && !this.pointers.has(e.pointerId)) this.#abortPress();
+        }, true);
+        window.addEventListener('pointermove', e => this.#move(e));
+        window.addEventListener('pointerup', e => this.#up(e));
+        window.addEventListener('pointercancel', e => this.#cancel(e));
+        this.svg.addEventListener('wheel', e => this.#wheel(e), { passive: false });
+        this.svg.addEventListener('dblclick', e => this.#emit(Events.CANVAS_DOUBLE_CLICKED, e));
+        this.svg.addEventListener('contextmenu', e => {
+            e.preventDefault();
+            this.#abortPress();
+            this.#emit(Events.CANVAS_CONTEXT_MENU, e);
+        });
+
+        new ResizeObserver(() => {
+            this.rect = this.svg.getBoundingClientRect();
+            this.#applyView();
+        }).observe(this.svg);
+
+        this.eventBus.on(Events.TOOL_SELECTED, ({ toolId }) => { this.tool = toolId; });
+
+        window.addEventListener('keydown', e => {
+            if (e.code !== 'Space' || isTyping(e.target) || e.target.closest?.('button, dialog')) return;
+            e.preventDefault();
+            this.#setSpace(true);
+        });
+        window.addEventListener('keyup', e => { if (e.code === 'Space') this.#setSpace(false); });
+        window.addEventListener('blur', () => this.#setSpace(false));
     }
 
-    setupEventListeners() {
-        // Mouse events on SVG
-        this.svg.addEventListener('mousedown', this.handleMouseDown.bind(this));
-        this.svg.addEventListener('mousemove', this.handleMouseMove.bind(this));
-        this.svg.addEventListener('mouseup', this.handleMouseUp.bind(this));
-        this.svg.addEventListener('mouseleave', this.handleMouseLeave.bind(this));
-        this.svg.addEventListener('wheel', this.handleWheel.bind(this), { passive: false });
-        this.svg.addEventListener('dblclick', this.handleDoubleClick.bind(this));
-
-        // Context menu
-        this.svg.addEventListener('contextmenu', (e) => e.preventDefault());
-
-        // Zoom buttons
-        document.getElementById('zoom-in')?.addEventListener('click', () => this.zoomBy(0.1));
-        document.getElementById('zoom-out')?.addEventListener('click', () => this.zoomBy(-0.1));
-        document.getElementById('zoom-fit')?.addEventListener('click', () => this.fitToContent());
-
-        // Window resize
-        window.addEventListener('resize', this.handleResize.bind(this));
+    #setSpace(held) {
+        this.spaceHeld = held;
+        this.svg.classList.toggle('is-pannable', held);
     }
 
-    /**
-     * Convert screen coordinates to SVG coordinates
-     * @param {number} screenX - Screen X
-     * @param {number} screenY - Screen Y
-     * @returns {Point} SVG coordinates
-     */
-    screenToSVG(screenX, screenY) {
-        const rect = this.svg.getBoundingClientRect();
-        const x = (screenX - rect.left) / this.zoom + this.viewBox.x;
-        const y = (screenY - rect.top) / this.zoom + this.viewBox.y;
-        return new Point(x, y);
-    }
-
-    /**
-     * Convert SVG coordinates to screen coordinates
-     * @param {number} svgX - SVG X
-     * @param {number} svgY - SVG Y
-     * @returns {Point} Screen coordinates
-     */
-    svgToScreen(svgX, svgY) {
-        const rect = this.svg.getBoundingClientRect();
-        const x = (svgX - this.viewBox.x) * this.zoom + rect.left;
-        const y = (svgY - this.viewBox.y) * this.zoom + rect.top;
-        return new Point(x, y);
-    }
-
-    handleMouseDown(e) {
-        const point = this.screenToSVG(e.clientX, e.clientY);
-
-        // Middle mouse button or space+click for panning
-        if (e.button === 1 || (e.button === 0 && e.altKey)) {
-            this.startPan(e);
-            return;
-        }
-
-        // Left click
-        if (e.button === 0) {
-            this.eventBus.emit(Events.CANVAS_CLICKED, {
-                point,
-                target: e.target,
-                shiftKey: e.shiftKey,
-                ctrlKey: e.ctrlKey,
-                originalEvent: e
-            });
-        }
-    }
-
-    handleMouseMove(e) {
-        const point = this.screenToSVG(e.clientX, e.clientY);
-        this.lastMousePosition = point;
-
-        // Update status bar position
-        this.updatePositionDisplay(point);
-
-        if (this.isPanning) {
-            this.doPan(e);
-            return;
-        }
-
-        this.eventBus.emit(Events.CANVAS_MOUSE_MOVE, {
-            point,
-            target: e.target,
-            originalEvent: e
+    #emit(type, e, extra = {}) {
+        this.eventBus.emit(type, {
+            point: this.toCanvas(e.clientX, e.clientY),
+            target: document.elementFromPoint(e.clientX, e.clientY) || this.svg,
+            clientX: e.clientX,
+            clientY: e.clientY,
+            ...extra
         });
     }
 
-    handleMouseUp(e) {
-        if (this.isPanning) {
-            this.endPan();
+    #down(e) {
+        this.rect = this.svg.getBoundingClientRect();
+        this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this.pointers.size === 2) {
+            this.#abortPress();
+            this.mode = 'pinch';
+            return;
         }
-    }
+        if (this.pointers.size > 2) return;
 
-    handleMouseLeave(e) {
-        if (this.isPanning) {
-            this.endPan();
+        if (e.button === 1 || (e.button === 0 && (e.altKey || this.spaceHeld || this.tool === 'pan'))) {
+            e.preventDefault();
+            this.beginPan();
+            return;
         }
-    }
+        if (e.button !== 0 || (isMac && e.ctrlKey)) return; // right click opens the menu
 
-    handleDoubleClick(e) {
-        const point = this.screenToSVG(e.clientX, e.clientY);
-        this.eventBus.emit('canvas:dblclick', {
-            point,
-            target: e.target,
-            originalEvent: e
+        this.mode = 'press';
+        this.#emit(Events.CANVAS_PRESSED, e, {
+            additive: e.shiftKey || e.ctrlKey || e.metaKey,
+            touch: e.pointerType === 'touch'
         });
     }
 
-    handleWheel(e) {
+    #move(e) {
+        const last = this.pointers.get(e.pointerId);
+        if (last && this.mode === 'pan') {
+            this.#panBy(e.clientX - last.x, e.clientY - last.y);
+        } else if (last && this.mode === 'pinch') {
+            this.#pinch(e, last);
+        } else {
+            this.pendingMove = { clientX: e.clientX, clientY: e.clientY };
+            this.frame ||= requestAnimationFrame(() => this.#flushMove());
+        }
+        if (last) {
+            last.x = e.clientX;
+            last.y = e.clientY;
+        }
+    }
+
+    #flushMove() {
+        cancelAnimationFrame(this.frame);
+        this.frame = 0;
+        if (!this.pendingMove) return;
+        const e = this.pendingMove;
+        this.pendingMove = null;
+        this.#emit(Events.CANVAS_MOVED, e);
+    }
+
+    #up(e) {
+        if (!this.pointers.delete(e.pointerId)) return;
+        if (this.mode === 'press') {
+            this.#flushMove();
+            this.#emit(Events.CANVAS_RELEASED, e);
+        }
+        this.#endMode();
+    }
+
+    #cancel(e) {
+        if (!this.pointers.delete(e.pointerId)) return;
+        this.#abortPress();
+        this.#endMode();
+    }
+
+    /** After a pinch, the finger still down must not start anything */
+    #endMode() {
+        this.svg.classList.remove('is-panning');
+        this.mode = this.pointers.size ? 'pinch' : null;
+    }
+
+    #abortPress() {
+        if (this.mode !== 'press') return;
+        this.mode = null;
+        this.pendingMove = null;
+        this.eventBus.emit(Events.CANVAS_CANCELLED, {});
+    }
+
+    // ------------------------------------------------------------ view
+
+    /** Pan with the pointer that is currently down */
+    beginPan() {
+        this.mode = 'pan';
+        this.svg.classList.add('is-panning');
+    }
+
+    #panBy(dx, dy) {
+        this.setViewport({ x: this.view.x - dx / this.view.zoom, y: this.view.y - dy / this.view.zoom });
+    }
+
+    #pinch(e, last) {
+        if (this.pointers.size !== 2) return;
+        const other = Array.from(this.pointers.entries()).find(([id]) => id !== e.pointerId)[1];
+        const before = Math.hypot(last.x - other.x, last.y - other.y) || 1;
+        const after = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+        this.#panBy((e.clientX - last.x) / 2, (e.clientY - last.y) / 2);
+        this.zoomAt(this.view.zoom * (after / before), (e.clientX + other.x) / 2, (e.clientY + other.y) / 2);
+    }
+
+    #wheel(e) {
         e.preventDefault();
-
-        const delta = -e.deltaY * 0.001;
-        const point = this.screenToSVG(e.clientX, e.clientY);
-
-        this.zoomAtPoint(delta, point);
-    }
-
-    handleResize() {
-        this.updateViewBox();
-    }
-
-    // Panning
-    startPan(e) {
-        this.isPanning = true;
-        this.panStart = { x: e.clientX, y: e.clientY };
-        this.svg.classList.add('cursor-panning');
-    }
-
-    doPan(e) {
-        if (!this.panStart) return;
-
-        const dx = (e.clientX - this.panStart.x) / this.zoom;
-        const dy = (e.clientY - this.panStart.y) / this.zoom;
-
-        this.viewBox.x -= dx;
-        this.viewBox.y -= dy;
-
-        this.panStart = { x: e.clientX, y: e.clientY };
-        this.updateViewBox();
-
-        this.eventBus.emit(Events.CANVAS_PANNED, { x: this.viewBox.x, y: this.viewBox.y });
-    }
-
-    endPan() {
-        this.isPanning = false;
-        this.panStart = null;
-        this.svg.classList.remove('cursor-panning');
-    }
-
-    // Zooming
-    zoomBy(delta) {
-        const center = new Point(
-            this.viewBox.x + this.viewBox.width / 2,
-            this.viewBox.y + this.viewBox.height / 2
-        );
-        this.zoomAtPoint(delta, center);
-    }
-
-    zoomAtPoint(delta, point) {
-        const oldZoom = this.zoom;
-        this.zoom = clamp(this.zoom + delta, this.minZoom, this.maxZoom);
-
-        if (this.zoom === oldZoom) return;
-
-        // Adjust viewbox to zoom towards point
-        const scale = oldZoom / this.zoom;
-        this.viewBox.x = point.x - (point.x - this.viewBox.x) * scale;
-        this.viewBox.y = point.y - (point.y - this.viewBox.y) * scale;
-
-        this.updateViewBox();
-        this.updateZoomDisplay();
-
-        this.eventBus.emit(Events.CANVAS_ZOOMED, { zoom: this.zoom });
-    }
-
-    setZoom(zoom) {
-        this.zoom = clamp(zoom, this.minZoom, this.maxZoom);
-        this.updateViewBox();
-        this.updateZoomDisplay();
-    }
-
-    fitToContent() {
-        // TODO: Calculate bounding box of all shapes and fit view
-        this.viewBox.x = 0;
-        this.viewBox.y = 0;
-        this.zoom = 1;
-        this.updateViewBox();
-        this.updateZoomDisplay();
-    }
-
-    updateViewBox() {
-        const rect = this.container.getBoundingClientRect();
-        this.viewBox.width = rect.width / this.zoom;
-        this.viewBox.height = rect.height / this.zoom;
-
-        this.svg.setAttribute('viewBox',
-            `${this.viewBox.x} ${this.viewBox.y} ${this.viewBox.width} ${this.viewBox.height}`
-        );
-    }
-
-    updateZoomDisplay() {
-        const zoomLevel = document.getElementById('zoom-level');
-        if (zoomLevel) {
-            zoomLevel.textContent = `${Math.round(this.zoom * 100)}%`;
+        const unit = e.deltaMode === 1 ? 16 : 1;
+        if (e.ctrlKey || e.metaKey) {
+            // Trackpad pinches arrive as small ctrl+wheel steps
+            const step = clamp(e.deltaY * unit, -60, 60);
+            this.zoomAt(this.view.zoom * Math.exp(-step * 0.008), e.clientX, e.clientY);
+        } else if (e.shiftKey && !e.deltaX) {
+            this.#panBy(-e.deltaY * unit, 0);
+        } else {
+            this.#panBy(-e.deltaX * unit, -e.deltaY * unit);
         }
     }
 
-    updatePositionDisplay(point) {
-        const positionDisplay = document.getElementById('status-position');
-        if (positionDisplay) {
-            positionDisplay.textContent = `X: ${Math.round(point.x)}, Y: ${Math.round(point.y)}`;
+    /** Zoom keeping the canvas point under (clientX, clientY) in place */
+    zoomAt(zoom, clientX = this.rect.left + this.rect.width / 2, clientY = this.rect.top + this.rect.height / 2) {
+        const next = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
+        const p = this.toCanvas(clientX, clientY);
+        this.setViewport({
+            zoom: next,
+            x: p.x - (clientX - this.rect.left) / next,
+            y: p.y - (clientY - this.rect.top) / next
+        });
+    }
+
+    /** Show the given box, never larger than 100% */
+    fit(box) {
+        if (!box || !this.rect.width) {
+            this.setViewport({ x: 0, y: 0, zoom: 1 });
+            return;
         }
+        const pad = Math.min(48, this.rect.width * 0.06);
+        const zoom = clamp(Math.min(
+            this.rect.width / (box.width + pad * 2),
+            this.rect.height / (box.height + pad * 2)
+        ), MIN_ZOOM, 1);
+        this.setViewport({
+            zoom,
+            x: box.x + box.width / 2 - this.rect.width / zoom / 2,
+            y: box.y + box.height / 2 - this.rect.height / zoom / 2
+        });
     }
 
-    /**
-     * Set cursor style
-     * @param {string} cursor - Cursor type
-     */
-    setCursor(cursor) {
-        // Remove all cursor classes
-        this.svg.className = 'canvas';
-        if (cursor) {
-            this.svg.classList.add(`cursor-${cursor}`);
-        }
+    getViewport() { return { ...this.view }; }
+
+    setViewport(view) {
+        Object.assign(this.view, view);
+        this.view.zoom = clamp(this.view.zoom, MIN_ZOOM, MAX_ZOOM);
+        this.#applyView();
+        this.eventBus.emit(Events.CANVAS_VIEW_CHANGED, this.getViewport());
     }
 
-    /**
-     * Get the shape layer for rendering shapes
-     * @returns {SVGElement}
-     */
-    getShapeLayer() {
-        return this.shapeLayer;
+    #applyView() {
+        const { x, y, zoom } = this.view;
+        const width = Math.max(1, this.rect.width / zoom);
+        const height = Math.max(1, this.rect.height / zoom);
+        this.svg.setAttribute('viewBox', `${x} ${y} ${width} ${height}`);
+        // The grid only ever covers what is visible, and is hidden when too dense
+        this.grid.style.display = zoom < 0.45 ? 'none' : '';
+        for (const [k, v] of Object.entries({ x, y, width, height })) this.grid.setAttribute(k, v);
     }
 
-    /**
-     * Get the connection layer for rendering connections
-     * @returns {SVGElement}
-     */
-    getConnectionLayer() {
-        return this.connectionLayer;
+    toCanvas(clientX, clientY) {
+        return new Point((clientX - this.rect.left) / this.view.zoom + this.view.x, (clientY - this.rect.top) / this.view.zoom + this.view.y);
     }
 
-    /**
-     * Get the interaction layer for temporary elements
-     * @returns {SVGElement}
-     */
-    getInteractionLayer() {
-        return this.interactionLayer;
+    toClient(x, y) {
+        return new Point((x - this.view.x) * this.view.zoom + this.rect.left, (y - this.view.y) * this.view.zoom + this.rect.top);
     }
 
-    /**
-     * Clear a layer
-     * @param {SVGElement} layer - Layer to clear
-     */
-    clearLayer(layer) {
-        while (layer.firstChild) {
-            layer.removeChild(layer.firstChild);
-        }
-    }
+    // ------------------------------------------------------------ layers
 
-    /**
-     * Clear all content
-     */
-    clearAll() {
-        this.clearLayer(this.shapeLayer);
-        this.clearLayer(this.connectionLayer);
-        this.clearLayer(this.interactionLayer);
+    /** Containers sit behind connectors; other shapes in front */
+    layerFor(shape) { return shape.isContainer ? this.containerLayer : this.shapeLayer; }
+
+    setCursor(cursor) { this.svg.style.cursor = cursor || ''; }
+
+    clear() {
+        [this.containerLayer, this.connectionLayer, this.shapeLayer, this.interactionLayer].forEach(l => l.replaceChildren());
     }
 }

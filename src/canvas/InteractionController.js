@@ -1,857 +1,675 @@
 /**
- * InteractionController - Handles all canvas interactions
- * Implements State pattern for different tool modes
+ * InteractionController - turns canvas input into commands.
+ *
+ * A press starts a gesture (drag, resize, marquee, connect...). Each gesture is
+ * an object with move(), end() and cancel(); cancel restores the starting state,
+ * so Escape or a second finger can interrupt anything safely.
  */
 
 import { EventBus, Events } from '../core/EventBus.js';
-import { CommandManager } from '../core/CommandManager.js';
+import { CommandManager, CompositeCommand } from '../core/CommandManager.js';
 import { PluginRegistry } from '../core/PluginRegistry.js';
-import { Point, snapToGrid } from '../utils/geometry.js';
+import { Rectangle, snapToGrid, generateId } from '../utils/geometry.js';
 import { ShapeFactory } from '../shapes/ShapeFactory.js';
 import { Connection } from '../shapes/Connection.js';
+import { svgEl } from '../shapes/draw.js';
+import { arrange } from '../model/layout.js';
+import { findGuides, drawGuides, clearGuides } from './guides.js';
+import { isMac, isTyping } from './SVGCanvas.js';
 import {
-    AddShapeCommand,
-    RemoveShapeCommand,
-    MoveShapesCommand,
-    AddConnectionCommand,
-    ResizeShapeCommand
+    AddShapeCommand, RemoveShapeCommand, MoveShapesCommand, SetPositionsCommand, ResizeShapeCommand, ReorderShapeCommand,
+    AddConnectionCommand, RemoveConnectionCommand, ReconnectCommand, UpdateWaypointsCommand, MoveMessageCommand, SetShapeFieldCommand
 } from '../commands/Commands.js';
 
-export class InteractionController {
-    constructor(canvas, diagram, selectionManager) {
-        this.canvas = canvas;
-        this.diagram = diagram;
-        this.selectionManager = selectionManager;
+const GRID = 20;
+const DRAG_START = 4; // px on screen before a press becomes a drag
 
+export class InteractionController {
+    constructor({ canvas, diagram, selection, textEditor }) {
+        Object.assign(this, { canvas, diagram, selection, textEditor });
         this.eventBus = EventBus.getInstance();
         this.commandManager = CommandManager.getInstance();
         this.pluginRegistry = PluginRegistry.getInstance();
 
-        this.currentTool = 'select';
-        this.state = 'idle'; // idle, dragging, connecting, drawing, resizing
+        this.tool = 'select';
+        this.gesture = null;
+        this.connecting = null; // { shape, point } once a connector's source is chosen
+        this.clipboard = null;
+        this.pasteCount = 0;
 
-        // Drag state
-        this.dragStartPoint = null;
-        this.dragOffset = null;
-        this.isDragging = false;
-
-        // Resize state
-        this.isResizing = false;
-        this.resizeHandle = null;
-        this.resizeStartBounds = null;
-
-        // Connection state
-        this.connectionSource = null;
-        this.connectionPreview = null;
-
-        // Connection endpoint dragging state
-        this.draggingEndpoint = null;
-        this.draggingConnection = null;
-        this.draggingEndpointType = null; // 'source' or 'target'
-
-        // Text editor reference (set from main.js)
-        this.textEditor = null;
-
-        this.init();
+        const on = (event, fn) => this.eventBus.on(event, fn.bind(this));
+        on(Events.CANVAS_PRESSED, this.press);
+        on(Events.CANVAS_MOVED, this.move);
+        on(Events.CANVAS_RELEASED, this.release);
+        on(Events.CANVAS_CANCELLED, this.cancel);
+        on(Events.CANVAS_DOUBLE_CLICKED, this.doubleClick);
+        on(Events.CANVAS_CONTEXT_MENU, this.contextMenu);
+        on(Events.TOOL_SELECTED, this.toolSelected);
+        on(Events.TOOL_DROPPED, ({ toolId, x, y }) => this.createShape(toolId, x, y));
+        on(Events.APP_ACTION, ({ action }) => this.act(action));
+        document.addEventListener('keydown', e => this.keyDown(e));
     }
 
-    /**
-     * Set the text editor reference
-     */
-    setTextEditor(textEditor) {
-        this.textEditor = textEditor;
+    setDiagram(diagram) {
+        this.cancel();
+        this.diagram = diagram;
     }
 
-    init() {
-        // Listen for tool changes
-        this.eventBus.on(Events.TOOL_SELECTED, this.handleToolSelected.bind(this));
+    // ------------------------------------------------------------ helpers
 
-        // Listen for canvas events
-        this.eventBus.on(Events.CANVAS_CLICKED, this.handleCanvasClicked.bind(this));
-        this.eventBus.on(Events.CANVAS_MOUSE_MOVE, this.handleCanvasMouseMove.bind(this));
-        this.eventBus.on('canvas:dblclick', this.handleCanvasDoubleClick.bind(this));
+    get plugin() { return this.pluginRegistry.getActive(); }
 
-        // Listen for drag-drop from toolbar
-        this.eventBus.on('tool:dropped', this.handleToolDropped.bind(this));
+    notify(message, type = 'info') { this.eventBus.emit(Events.NOTIFY, { message, type }); }
 
-        // Listen for shape events
-        this.eventBus.on(Events.SHAPE_ADDED, this.handleShapeAdded.bind(this));
+    requestTool(toolId) { this.eventBus.emit(Events.TOOL_REQUESTED, { toolId }); }
 
-        // Keyboard events
-        document.addEventListener('keydown', this.handleKeyDown.bind(this));
-        document.addEventListener('keyup', this.handleKeyUp.bind(this));
-
-        // Mouse up on document (for finishing drags)
-        document.addEventListener('mouseup', this.handleMouseUp.bind(this));
+    shapeAt(target) {
+        const el = target?.closest?.('.shape');
+        return (el && this.diagram.getShape(el.dataset.id)) || null;
     }
 
-    /**
-     * Handle tool dropped from toolbar via drag-drop
-     */
-    handleToolDropped({ toolId, toolType, x, y }) {
-        const plugin = this.pluginRegistry.getActive();
-        if (!plugin) return;
-
-        // Get shape tools from plugin to validate it's a shape
-        const shapeTools = plugin.getShapeTools();
-        const shapeTool = shapeTools.find(t => t.id === toolId);
-
-        // Also check shapeDefs (backward compatibility) or connector tools
-        const shapeDefs = plugin.getShapeDefinitions();
-        const connectorTypes = plugin.getConnectorTypes();
-        const isConnector = connectorTypes.some(c => c.type === toolId);
-
-        // Don't process connector drops (they need click-based connection)
-        if (isConnector) return;
-
-        // Create shape if valid shape tool or shape definition exists
-        if (shapeTool || shapeDefs[toolId]) {
-            const snappedX = snapToGrid(x, 20);
-            const snappedY = snapToGrid(y, 20);
-
-            // Get default sizes - check ShapeFactory first, then shapeDefs
-            let defaultWidth = 100;
-            let defaultHeight = 60;
-
-            if (shapeDefs[toolId]) {
-                defaultWidth = shapeDefs[toolId].defaultWidth || 100;
-                defaultHeight = shapeDefs[toolId].defaultHeight || 60;
-            } else if (ShapeFactory.has(toolId)) {
-                // ShapeFactory has defaults registered for this type
-                const tempShape = ShapeFactory.create(toolId, { x: 0, y: 0 });
-                defaultWidth = tempShape.width || 100;
-                defaultHeight = tempShape.height || 60;
-            }
-
-            const shape = ShapeFactory.create(toolId, {
-                x: snappedX - defaultWidth / 2,
-                y: snappedY - defaultHeight / 2,
-                width: defaultWidth,
-                height: defaultHeight,
-                diagramType: plugin.id
-            });
-
-            const command = new AddShapeCommand(this.diagram, shape);
-            this.commandManager.execute(command);
-
-            // Select the new shape
-            this.selectionManager.selectShape(shape);
-        }
+    connectionAt(target) {
+        const el = target?.closest?.('.connector, [data-connection-id]');
+        return (el && this.diagram.getConnection(el.dataset.id || el.dataset.connectionId)) || null;
     }
 
-    handleToolSelected({ toolId }) {
-        this.currentTool = toolId;
-        this.resetState();
-
-        // Update cursor
-        switch (toolId) {
-            case 'select':
-                this.canvas.setCursor('select');
-                break;
-            case 'pan':
-                this.canvas.setCursor('pan');
-                break;
-            case 'delete':
-                this.canvas.setCursor('not-allowed');
-                break;
-            default:
-                this.canvas.setCursor('crosshair');
-        }
+    toolSelected({ toolId }) {
+        this.cancel();
+        this.tool = toolId;
+        this.canvas.setCursor({ select: '', pan: 'grab', delete: 'not-allowed' }[toolId] ?? 'crosshair');
     }
 
-    handleCanvasClicked({ point, target, shiftKey, ctrlKey, originalEvent }) {
-        const svgPoint = point;
+    // ------------------------------------------------------------ input
 
-        switch (this.currentTool) {
-            case 'select':
-                this.handleSelectClick(svgPoint, target, shiftKey, ctrlKey, originalEvent);
-                break;
-            case 'delete':
-                this.handleDeleteClick(svgPoint, target);
-                break;
-            default:
-                // Check if it's a shape or connector tool
-                const plugin = this.pluginRegistry.getActive();
-                if (plugin) {
-                    const shapeDefs = plugin.getShapeDefinitions();
-                    const connectorTypes = plugin.getConnectorTypes();
-
-                    if (shapeDefs[this.currentTool]) {
-                        this.handleShapeToolClick(svgPoint);
-                    } else if (connectorTypes.find(c => c.type === this.currentTool)) {
-                        this.handleConnectorToolClick(svgPoint, target);
-                    }
-                }
-        }
+    press(e) {
+        this.textEditor.finish();
+        if (this.tool === 'select') this.pressSelect(e);
+        else if (this.tool === 'delete') this.pressDelete(e);
+        else if (this.plugin.getShape(this.tool)) this.createShape(this.tool, e.point.x, e.point.y);
+        else if (this.plugin.getConnector(this.tool)) this.pressConnect(e);
     }
 
-    handleSelectClick(point, target, shiftKey, ctrlKey, originalEvent) {
-        // Check for resize handle click first
-        const resizeHandle = target.closest('.resize-handle');
-        if (resizeHandle) {
-            const handleId = resizeHandle.dataset.handle;
-            const shapeId = resizeHandle.closest('.resize-handles')?.dataset.shapeId;
-            const shape = shapeId ? this.diagram.getShape(shapeId) : this.selectionManager.getPrimarySelection();
-
-            if (shape && handleId) {
-                this.startResize(shape, handleId, point);
-                return;
-            }
-        }
-
-        // Check for connector endpoint click (for reconnection)
-        const endpointHandle = target.closest('.connector__endpoint');
-        if (endpointHandle) {
-            const connectorElement = endpointHandle.closest('.connector');
-            if (connectorElement) {
-                const connId = connectorElement.dataset.id;
-                const connection = this.diagram.getConnection(connId);
-                if (connection) {
-                    const isSource = endpointHandle.classList.contains('connector__endpoint--source');
-                    this.startEndpointDrag(connection, isSource ? 'source' : 'target', point);
-                    return;
-                }
-            }
-        }
-
-        // Find what was clicked
-        const shapeElement = target.closest('.shape');
-        const connectorElement = target.closest('.connector');
-
-        if (shapeElement) {
-            const shapeId = shapeElement.dataset.id;
-            const shape = this.diagram.getShape(shapeId);
-
-            if (shape) {
-                if (shiftKey || ctrlKey) {
-                    // Add to / toggle selection
-                    this.selectionManager.toggleShape(shape);
-                } else {
-                    this.selectionManager.selectShape(shape);
-                }
-
-                // Start drag
-                this.startDrag(point, originalEvent);
-            }
-        } else if (connectorElement) {
-            const connId = connectorElement.dataset.id;
-            const connection = this.diagram.getConnection(connId);
-            if (connection) {
-                this.selectionManager.selectConnection(connection);
-            }
-        } else {
-            // Clicked on empty canvas - clear selection
-            if (!shiftKey && !ctrlKey) {
-                this.selectionManager.clearSelection();
-            }
-        }
+    move(e) {
+        if (this.gesture) this.gesture.move(e);
+        else if (this.connecting) this.previewConnection(e);
     }
 
-    /**
-     * Start resizing a shape
-     */
-    startResize(shape, handleId, point) {
-        this.isResizing = true;
-        this.state = 'resizing';
-        this.resizeHandle = handleId;
-        this.resizeStartBounds = {
-            x: shape.x,
-            y: shape.y,
-            width: shape.width,
-            height: shape.height
-        };
-        this.dragStartPoint = new Point(point.x, point.y);
-        this.resizingShape = shape;
-
-        // Set appropriate cursor
-        const cursorMap = {
-            'nw': 'nwse-resize', 'ne': 'nesw-resize',
-            'sw': 'nesw-resize', 'se': 'nwse-resize',
-            'n': 'ns-resize', 's': 'ns-resize',
-            'e': 'ew-resize', 'w': 'ew-resize'
-        };
-        this.canvas.setCursor(cursorMap[handleId] || 'move');
+    release(e) {
+        const gesture = this.gesture;
+        this.gesture = null;
+        gesture?.end(e);
     }
 
-    /**
-     * Handle resize dragging
-     */
-    doResize(point) {
-        if (!this.resizingShape || !this.dragStartPoint) return;
-
-        const dx = point.x - this.dragStartPoint.x;
-        const dy = point.y - this.dragStartPoint.y;
-
-        const newBounds = this.calculateNewBounds(
-            this.resizeStartBounds,
-            this.resizeHandle,
-            dx, dy
-        );
-
-        // Apply new bounds
-        this.resizingShape.x = newBounds.x;
-        this.resizingShape.y = newBounds.y;
-        this.resizingShape.width = newBounds.width;
-        this.resizingShape.height = newBounds.height;
-        this.resizingShape.updateElement();
-
-        // Update connections
-        this.diagram.getConnections().forEach(conn => conn.updateElement());
-
-        // Emit update for handle repositioning
-        this.eventBus.emit(Events.SHAPE_UPDATED, { shape: this.resizingShape });
+    /** Abandon whatever is in progress and restore the previous state */
+    cancel() {
+        const gesture = this.gesture;
+        this.gesture = null;
+        gesture?.cancel?.();
+        this.connecting = null;
+        this.clearPreview();
+        this.eventBus.emit('canvas:hint', { text: null });
     }
 
-    /**
-     * Start dragging a connector endpoint for reconnection
-     */
-    startEndpointDrag(connection, endpointType, point) {
-        this.draggingEndpoint = true;
-        this.state = 'dragging-endpoint';
-        this.draggingConnection = connection;
-        this.draggingEndpointType = endpointType;
-        this.dragStartPoint = new Point(point.x, point.y);
-        
-        // Select the connection
-        this.selectionManager.selectConnection(connection);
-        
-        this.canvas.setCursor('move');
-    }
-
-    /**
-     * Handle endpoint dragging
-     */
-    doEndpointDrag(point, target) {
-        if (!this.draggingConnection) return;
-
-        // Update the endpoint position visually (preview)
-        // The connection will snap to a shape when dropped
-        
-        // Highlight potential target shapes
-        document.querySelectorAll('.shape--connecting').forEach(el => {
-            el.classList.remove('shape--connecting');
-        });
-        
-        const shapeElement = target.closest('.shape');
-        if (shapeElement) {
-            const shapeId = shapeElement.dataset.id;
-            // Don't allow connecting to the other end's shape for the same connection
-            const otherShapeId = this.draggingEndpointType === 'source' 
-                ? this.draggingConnection.target.shapeId 
-                : this.draggingConnection.source.shapeId;
-            
-            if (shapeId !== otherShapeId) {
-                shapeElement.classList.add('shape--connecting');
-            }
-        }
-    }
-
-    /**
-     * End endpoint dragging - reconnect to new shape if valid
-     */
-    endEndpointDrag(point, target) {
-        if (!this.draggingConnection) return;
-
-        const shapeElement = target?.closest('.shape');
-        if (shapeElement) {
-            const shapeId = shapeElement.dataset.id;
-            const newShape = this.diagram.getShape(shapeId);
-            
-            if (newShape) {
-                // Check it's not the same shape as the other endpoint
-                const otherShapeId = this.draggingEndpointType === 'source' 
-                    ? this.draggingConnection.target.shapeId 
-                    : this.draggingConnection.source.shapeId;
-                
-                if (shapeId !== otherShapeId) {
-                    // Reconnect
-                    if (this.draggingEndpointType === 'source') {
-                        this.draggingConnection.setSource(newShape, 'auto');
-                    } else {
-                        this.draggingConnection.setTarget(newShape, 'auto');
-                    }
-                }
-            }
-        }
-
-        // Clean up
-        document.querySelectorAll('.shape--connecting').forEach(el => {
-            el.classList.remove('shape--connecting');
-        });
-        
-        this.draggingEndpoint = false;
-        this.state = 'idle';
-        this.draggingConnection = null;
-        this.draggingEndpointType = null;
-        this.canvas.setCursor('select');
-    }
-
-    /**
-     * End resizing - save the operation for undo/redo
-     */
-    endResize() {
-        if (this.resizingShape && this.resizeStartBounds) {
-            const newBounds = {
-                x: this.resizingShape.x,
-                y: this.resizingShape.y,
-                width: this.resizingShape.width,
-                height: this.resizingShape.height
-            };
-            
-            // Only create command if bounds actually changed
-            if (newBounds.x !== this.resizeStartBounds.x ||
-                newBounds.y !== this.resizeStartBounds.y ||
-                newBounds.width !== this.resizeStartBounds.width ||
-                newBounds.height !== this.resizeStartBounds.height) {
-                
-                const command = new ResizeShapeCommand(
-                    this.resizingShape,
-                    { ...this.resizeStartBounds },
-                    { ...newBounds }
-                );
-                // Don't execute since we already applied the changes visually
-                // Just add to history for undo
-                this.commandManager.addToHistory(command);
-            }
-        }
-        
-        this.isResizing = false;
-        this.state = 'idle';
-        this.resizeHandle = null;
-        this.resizeStartBounds = null;
-        this.resizingShape = null;
-        this.canvas.setCursor('select');
-    }
-
-    /**
-     * Calculate new bounds based on handle drag
-     */
-    calculateNewBounds(original, handleId, dx, dy) {
-        let { x, y, width, height } = original;
-
-        switch (handleId) {
-            case 'nw':
-                x += dx; y += dy;
-                width -= dx; height -= dy;
-                break;
-            case 'n':
-                y += dy; height -= dy;
-                break;
-            case 'ne':
-                y += dy;
-                width += dx; height -= dy;
-                break;
-            case 'e':
-                width += dx;
-                break;
-            case 'se':
-                width += dx; height += dy;
-                break;
-            case 's':
-                height += dy;
-                break;
-            case 'sw':
-                x += dx;
-                width -= dx; height += dy;
-                break;
-            case 'w':
-                x += dx; width -= dx;
-                break;
-        }
-
-        // Enforce minimum size
-        const minW = 40, minH = 30;
-        if (width < minW) { if (handleId.includes('w')) x -= (minW - width); width = minW; }
-        if (height < minH) { if (handleId.includes('n')) y -= (minH - height); height = minH; }
-
-        return { x, y, width, height };
-    }
-
-    handleDeleteClick(point, target) {
-        const shapeElement = target.closest('.shape');
-        if (shapeElement) {
-            const shapeId = shapeElement.dataset.id;
-            const shape = this.diagram.getShape(shapeId);
-            if (shape) {
-                const command = new RemoveShapeCommand(this.diagram, shape);
-                this.commandManager.execute(command);
-            }
-        }
-    }
-
-    handleShapeToolClick(point) {
-        // Create shape at clicked position (snapped to grid)
-        const snappedPoint = new Point(
-            snapToGrid(point.x, 20),
-            snapToGrid(point.y, 20)
-        );
-
-        const plugin = this.pluginRegistry.getActive();
-        const shapeDef = plugin.getShapeDefinitions()[this.currentTool];
-
-        if (shapeDef) {
-            const shape = ShapeFactory.create(this.currentTool, {
-                x: snappedPoint.x - shapeDef.defaultWidth / 2,
-                y: snappedPoint.y - shapeDef.defaultHeight / 2,
-                width: shapeDef.defaultWidth,
-                height: shapeDef.defaultHeight,
-                diagramType: plugin.id
-            });
-
-            const command = new AddShapeCommand(this.diagram, shape);
-            this.commandManager.execute(command);
-
-            // Select the new shape
-            this.selectionManager.selectShape(shape);
-
-            // Switch to select tool
-            this.eventBus.emit(Events.TOOL_SELECTED, { toolId: 'select' });
-        }
-    }
-
-    handleConnectorToolClick(point, target) {
-        const shapeElement = target.closest('.shape');
-        
-        // For sequence diagrams, also check if clicked on lifeline
-        const lifelineElement = target.closest('.lifeline');
-
-        if (!shapeElement && !lifelineElement) {
-            // Clicked on empty space - cancel connection
-            this.resetConnectionState();
+    pressSelect(e) {
+        const { point, target, additive, touch } = e;
+        const handle = target.closest('.resize-handle');
+        if (handle) {
+            const shape = this.diagram.getShape(handle.closest('.resize-handles').dataset.shapeId);
+            if (shape) this.gesture = handle.dataset.handle === 'lifeline' ? this.stretchLifeline(shape, point) : this.resize(shape, handle.dataset.handle, point);
             return;
         }
 
-        // Get shape from either shape element or lifeline's parent
-        let shape;
-        if (shapeElement) {
-            const shapeId = shapeElement.dataset.id;
-            shape = this.diagram.getShape(shapeId);
-        } else if (lifelineElement) {
-            // Lifeline clicked - get parent shape
-            const parentGroup = lifelineElement.closest('.shape');
-            if (parentGroup) {
-                const shapeId = parentGroup.dataset.id;
-                shape = this.diagram.getShape(shapeId);
+        const connection = this.connectionAt(target);
+        if (connection) {
+            const endpoint = target.closest('.connector__endpoint');
+            const bend = target.closest('.connector__waypoint');
+            const add = target.closest('.connector__add-waypoint');
+            if (endpoint) this.gesture = this.reconnect(connection, endpoint.classList.contains('connector__endpoint--source') ? 'source' : 'target');
+            else if (bend) this.gesture = this.bend(connection, Number(bend.dataset.waypointIndex), false);
+            else if (add) this.gesture = this.bend(connection, Number(add.dataset.insertIndex), true);
+            else if (additive) this.selection.toggle(connection, false);
+            else {
+                this.selection.select([], [connection]);
+                if (connection.isPinned('source') && connection.isPinned('target')) this.gesture = this.dragMessage(connection, point);
             }
+            return;
         }
 
-        if (!shape) return;
-
-        const plugin = this.pluginRegistry.getActive();
-        const isSequenceDiagram = plugin.id === 'sequence';
-
-        if (!this.connectionSource) {
-            // Start connection
-            this.connectionSource = shape;
-            this.connectionSourceY = point.y; // Store Y position for sequence diagrams
-            this.state = 'connecting';
-
-            // Show connection preview tooltip
-            const preview = document.getElementById('connection-preview');
-            if (preview) preview.style.display = 'block';
-
-        } else if (this.connectionSource.id !== shape.id) {
-            // Complete connection
-            const validationResult = plugin.validateConnection(this.connectionSource, shape, this.currentTool);
-
-            // Handle both boolean (true) and object ({valid: true}) return types
-            const isValid = validationResult === true || (validationResult && validationResult.valid);
-
-            if (isValid) {
-                // Get connector types and find the current connector definition
-                const connectorTypes = plugin.getConnectorTypes();
-                const connectorDef = connectorTypes.find(c => c.type === this.currentTool);
-                
-                // For sequence diagrams, use the same Y for horizontal messages
-                // or use specific Y positions for each endpoint
-                const connectionOptions = {
-                    type: this.currentTool,
-                    sourceId: this.connectionSource.id,
-                    targetId: shape.id,
-                    diagramType: plugin.id,
-                    style: {
-                        lineStyle: connectorDef?.lineStyle || 'solid',
-                        sourceArrow: connectorDef?.sourceArrow || 'none',
-                        targetArrow: connectorDef?.targetArrow || 'filled'
-                    }
-                };
-
-                // For sequence diagrams, add Y positions for lifeline connections
-                if (isSequenceDiagram) {
-                    // Use the target click Y position for both (horizontal message)
-                    // This makes messages horizontal as expected in sequence diagrams
-                    connectionOptions.sourceY = point.y;
-                    connectionOptions.targetY = point.y;
-                }
-
-                const connection = new Connection(connectionOptions);
-
-                // Set connection endpoints from source/target shapes
-                connection.sourceShape = this.connectionSource;
-                connection.targetShape = shape;
-
-                const command = new AddConnectionCommand(this.diagram, connection);
-                this.commandManager.execute(command);
-            } else {
-                const message = validationResult?.message || 'Invalid connection';
-                console.warn('Invalid connection:', message);
+        const shape = this.shapeAt(target);
+        if (shape) {
+            if (additive) {
+                this.selection.toggle(shape, true);
+                if (!this.selection.has(shape)) return;
             }
-
-            this.resetConnectionState();
+            const wasSelected = this.selection.has(shape);
+            if (!wasSelected) this.selection.select([shape]);
+            this.gesture = this.drag(shape, point, () => { if (wasSelected && !additive) this.selection.select([shape]); });
+            return;
         }
+
+        if (!additive) this.selection.clear();
+        if (touch) this.canvas.beginPan();
+        else this.gesture = this.marquee(point);
     }
 
-    handleCanvasMouseMove({ point, target }) {
-        if (this.isDragging && this.state === 'dragging') {
-            this.doDrag(point);
+    pressDelete({ target }) {
+        const shape = this.shapeAt(target);
+        const connection = shape ? null : this.connectionAt(target);
+        if (shape || connection) this.deleteElements(shape ? [shape] : [], connection ? [connection] : []);
+    }
+
+    doubleClick({ point, target }) {
+        if (this.tool !== 'select') return;
+        const connection = this.connectionAt(target);
+        const bend = target.closest('.connector__waypoint');
+        if (connection && bend) {
+            const after = connection.waypoints.filter((_, i) => i !== Number(bend.dataset.waypointIndex));
+            this.commandManager.execute(new UpdateWaypointsCommand(connection, connection.waypoints, after, 'Remove bend'));
+            return;
         }
+        const element = this.shapeAt(target) || connection;
+        if (element) this.textEditor.start(element, point);
+    }
 
-        // Handle resize dragging
-        if (this.isResizing && this.state === 'resizing') {
-            this.doResize(point);
-        }
+    // ------------------------------------------------------------ gestures
 
-        // Handle endpoint dragging
-        if (this.draggingEndpoint && this.state === 'dragging-endpoint') {
-            this.doEndpointDrag(point, target);
-        }
+    /** True once the pointer has moved far enough to mean a drag */
+    startedMoving(from, to) { return from.distanceTo(to) * this.canvas.view.zoom >= DRAG_START; }
 
-        if (this.state === 'connecting' && this.connectionSource) {
-            // Draw/update connection preview line from source to mouse
-            this.updateConnectionPreview(point);
+    drag(grabbed, start, onClick) {
+        const shapes = this.diagram.withContents(this.selection.getShapes());
+        const origins = shapes.map(shape => ({ shape, x: shape.x, y: shape.y }));
+        const within = this.diagram.getConnectionsWithin(shapes);
+        const moving = new Set(shapes);
+        const others = this.diagram.getShapes().filter(s => !moving.has(s)).map(s => s.getBounds());
+        const box = shapes.map(s => s.getBounds()).reduce((a, b) => a.union(b));
+        const grabbedAt = { x: grabbed.x, y: grabbed.y };
+        const layer = this.canvas.interactionLayer;
+        let active = false;
+        let dx = 0;
+        let dy = 0;
 
-            // Remove previous highlighting
-            document.querySelectorAll('.shape--connecting').forEach(el => {
-                el.classList.remove('shape--connecting');
-            });
-            document.querySelectorAll('.connection-point--active').forEach(el => {
-                el.classList.remove('connection-point--active');
-            });
+        const place = (nx, ny, dragging) => {
+            dx = nx;
+            dy = ny;
+            origins.forEach(o => { o.shape.x = o.x + dx; o.shape.y = o.y + dy; o.shape.updateElement(); });
+            this.eventBus.emit(Events.SHAPES_MOVED, { shapes, dragging: dragging && { within, dx, dy } });
+        };
 
-            // Highlight potential target shapes and connection points
-            const shapeElement = target.closest('.shape');
-            if (shapeElement && shapeElement.dataset.id !== this.connectionSource.id) {
-                shapeElement.classList.add('shape--connecting');
-                
-                // Highlight the nearest connection point
-                const connectionPoint = target.closest('.connection-point');
-                if (connectionPoint) {
-                    connectionPoint.classList.add('connection-point--active');
-                }
+        return {
+            move: ({ point }) => {
+                active ||= this.startedMoving(start, point);
+                if (!active) return;
+                const raw = { x: point.x - start.x, y: point.y - start.y };
+                const guides = findGuides({ x: box.x + raw.x, y: box.y + raw.y, width: box.width, height: box.height }, others, 5 / this.canvas.view.zoom);
+                const snap = (axis) => (guides[axis] ? raw[axis] + guides[axis].delta : snapToGrid(grabbedAt[axis] + raw[axis], GRID) - grabbedAt[axis]);
+                const [nx, ny] = [snap('x'), snap('y')];
+                if (nx !== dx || ny !== dy) place(nx, ny, true);
+                drawGuides(layer, guides);
+            },
+            end: () => {
+                clearGuides(layer);
+                if (!active) return onClick();
+                const [mx, my] = [dx, dy];
+                place(0, 0, false);
+                if (mx || my) this.commandManager.execute(new MoveShapesCommand(this.diagram, shapes, mx, my));
+            },
+            cancel: () => {
+                clearGuides(layer);
+                if (active) place(0, 0, false);
             }
-        }
+        };
     }
 
-    /**
-     * Update the connection preview line during connector creation
-     */
-    updateConnectionPreview(mousePoint) {
-        const interactionLayer = this.canvas.getInteractionLayer();
-
-        // Get or create preview line
-        let previewLine = interactionLayer.querySelector('.connection-preview-line');
-        if (!previewLine) {
-            previewLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-            previewLine.setAttribute('class', 'connection-preview-line connection-line-preview');
-            interactionLayer.appendChild(previewLine);
-        }
-
-        // Get source shape center
-        const sourceCenter = this.connectionSource.getBounds().center;
-
-        previewLine.setAttribute('x1', sourceCenter.x);
-        previewLine.setAttribute('y1', sourceCenter.y);
-        previewLine.setAttribute('x2', mousePoint.x);
-        previewLine.setAttribute('y2', mousePoint.y);
+    resize(shape, handle, start) {
+        const before = shape.getBaseBounds();
+        const b = shape.getBounds();
+        const snap = (v) => snapToGrid(v, GRID / 2);
+        return {
+            move: ({ point }) => {
+                let { left, right, top, bottom } = b;
+                const dx = point.x - start.x;
+                const dy = point.y - start.y;
+                if (handle.includes('w')) left = snap(left + dx);
+                if (handle.includes('e')) right = snap(right + dx);
+                if (handle.includes('n')) top = snap(top + dy);
+                if (handle.includes('s')) bottom = snap(bottom + dy);
+                // Width first: text may need more height once it is narrower
+                shape.baseWidth = Math.max(0, right - left);
+                shape.baseHeight = Math.max(0, bottom - top);
+                const { width, height } = shape;
+                shape.setBounds(handle.includes('w') ? right - width : left, handle.includes('n') ? bottom - height : top, width, height);
+            },
+            end: () => {
+                const after = shape.getBaseBounds();
+                if (JSON.stringify(after) !== JSON.stringify(before)) this.commandManager.execute(new ResizeShapeCommand(shape, before, after));
+            },
+            cancel: () => shape.setBounds(before.x, before.y, before.width, before.height)
+        };
     }
 
-    /**
-     * Remove connection preview line
-     */
-    removeConnectionPreview() {
-        const interactionLayer = this.canvas.getInteractionLayer();
-        const previewLine = interactionLayer.querySelector('.connection-preview-line');
-        if (previewLine) {
-            previewLine.remove();
+    stretchLifeline(shape, start) {
+        const before = shape.lifelineLength;
+        return {
+            move: ({ point }) => shape.setField('lifelineLength', Math.max(40, snapToGrid(before + point.y - start.y, GRID / 2))),
+            end: () => {
+                const after = shape.lifelineLength;
+                if (after !== before) this.commandManager.execute(new SetShapeFieldCommand(shape, 'lifelineLength', before, after));
+            },
+            cancel: () => shape.setField('lifelineLength', before)
+        };
+    }
+
+    dragMessage(connection, start) {
+        const before = [connection.source.offsetY, connection.target.offsetY];
+        let dy = 0;
+        const place = (value) => {
+            dy = value;
+            connection.source.offsetY = before[0] + dy;
+            connection.target.offsetY = before[1] + dy;
+            connection.updateElement();
+        };
+        return {
+            move: ({ point }) => { if (dy || this.startedMoving(start, point)) place(snapToGrid(point.y - start.y, GRID / 2)); },
+            end: () => {
+                const moved = dy;
+                place(0);
+                if (moved) this.commandManager.execute(new MoveMessageCommand(connection, moved));
+            },
+            cancel: () => place(0)
+        };
+    }
+
+    bend(connection, index, isNew) {
+        const before = connection.waypoints.map(p => ({ x: p.x, y: p.y }));
+        let moved = false;
+        return {
+            move: ({ point }) => {
+                const p = { x: snapToGrid(point.x, GRID / 2), y: snapToGrid(point.y, GRID / 2) };
+                const points = [...before];
+                points.splice(index, isNew ? 0 : 1, p);
+                moved = true;
+                connection.setWaypoints(points);
+            },
+            end: () => {
+                if (moved) this.commandManager.execute(new UpdateWaypointsCommand(connection, before, connection.waypoints));
+            },
+            cancel: () => connection.setWaypoints(before)
+        };
+    }
+
+    reconnect(connection, end) {
+        const fixed = connection.getBasePath().at(end === 'source' ? -1 : 0);
+        return {
+            move: ({ point, target }) => this.drawPreview(fixed, point, this.shapeAt(target)),
+            end: ({ point, target }) => {
+                this.clearPreview();
+                const shape = this.shapeAt(target);
+                const current = connection[`${end}Shape`];
+                if (!shape) return;
+                const pinned = typeof shape.getPointAtY === 'function' && connection.diagramType === 'sequence';
+                if (shape === current && !pinned) return;
+                const other = connection[end === 'source' ? 'targetShape' : 'sourceShape'];
+                const [source, target2] = end === 'source' ? [shape, other] : [other, shape];
+                const problem = this.plugin.checkConnection(source, target2, connection.type);
+                if (problem) return this.notify(problem, 'warning');
+                this.commandManager.execute(new ReconnectCommand(this.diagram, connection, end, shape, pinned ? Math.round(point.y - shape.y) : null));
+            },
+            cancel: () => this.clearPreview()
+        };
+    }
+
+    marquee(start) {
+        const rect = svgEl('rect', { class: 'marquee' });
+        const area = (p) => new Rectangle(Math.min(start.x, p.x), Math.min(start.y, p.y), Math.abs(p.x - start.x), Math.abs(p.y - start.y));
+        let active = false;
+        return {
+            move: ({ point }) => {
+                active ||= this.startedMoving(start, point);
+                if (!active) return;
+                const r = area(point);
+                for (const k of ['x', 'y', 'width', 'height']) rect.setAttribute(k, r[k]);
+                if (!rect.parentNode) this.canvas.interactionLayer.appendChild(rect);
+            },
+            end: ({ point }) => {
+                rect.remove();
+                if (!active) return;
+                const r = area(point);
+                const inside = (b) => b && b.x >= r.left && b.y >= r.top && b.x + b.width <= r.right && b.y + b.height <= r.bottom;
+                this.selection.add(
+                    this.diagram.getShapes().filter(s => inside(s.getBounds())),
+                    this.diagram.getConnections().filter(c => inside(c.getPathBounds()))
+                );
+            },
+            cancel: () => rect.remove()
+        };
+    }
+
+    // ------------------------------------------------------------ connecting
+
+    /** Click source then target, or drag from one to the other */
+    pressConnect({ point, target }) {
+        const shape = this.shapeAt(target);
+        const connector = this.plugin.getConnector(this.tool);
+        if (!shape) {
+            this.cancel();
+            return;
+        }
+        if (connector.self) {
+            this.createConnection(shape, shape, point);
+            return;
+        }
+        if (this.connecting) {
+            this.createConnection(this.connecting.shape, shape, point);
+            return;
+        }
+        this.connecting = { shape, point };
+        shape.element.classList.add('shape--connecting');
+        this.eventBus.emit('canvas:hint', { text: 'Now choose the element to connect to' });
+        this.gesture = {
+            move: (e) => this.previewConnection(e),
+            end: (e) => {
+                const other = this.shapeAt(e.target);
+                if (other && other !== shape && this.startedMoving(point, e.point)) this.createConnection(shape, other, e.point);
+            },
+            cancel: () => { }
+        };
+    }
+
+    previewConnection({ point, target }) {
+        const { shape } = this.connecting;
+        const from = typeof shape.getPointAtY === 'function' ? shape.getPointAtY(point.y, point) : shape.getOutline().box.center;
+        this.drawPreview(from, point, this.shapeAt(target));
+        shape.element?.classList.add('shape--connecting');
+    }
+
+    drawPreview(from, to, over) {
+        this.clearPreview();
+        over?.element?.classList.add('shape--connecting');
+        this.canvas.interactionLayer.appendChild(svgEl('line', { class: 'connection-preview', x1: from.x, y1: from.y, x2: to.x, y2: to.y }));
+    }
+
+    clearPreview() {
+        this.canvas.interactionLayer.querySelector('.connection-preview')?.remove();
+        this.canvas.svg.querySelectorAll('.shape--connecting').forEach(el => el.classList.remove('shape--connecting'));
+    }
+
+    createConnection(source, target, point) {
+        const connector = this.plugin.getConnector(this.tool);
+        const problem = this.plugin.checkConnection(source, target, connector.type);
+        this.cancel();
+        if (problem) {
+            this.notify(problem, 'warning');
+            return null;
         }
 
-        // Remove highlighting from all shapes
-        document.querySelectorAll('.shape--connecting').forEach(el => {
-            el.classList.remove('shape--connecting');
+        // A message is horizontal: at the clicked height, or level with a found/lost point
+        const pinnable = (s) => typeof s.getPointAtY === 'function';
+        const level = pinnable(target) ? (pinnable(source) ? point.y : source.getBounds().centerY) : target.getBounds().centerY;
+        const end = (shape) => ({ shapeId: shape.id, offsetY: pinnable(shape) ? Math.round(level - shape.y) : null });
+
+        const { lineStyle = 'solid', sourceArrow = 'none', targetArrow = 'none', middle, text = '' } = connector;
+        const connection = new Connection({
+            type: connector.type,
+            diagramType: this.plugin.id,
+            source: end(source),
+            target: end(target),
+            properties: { label: text },
+            style: { lineStyle, sourceArrow, targetArrow, ...(middle && { middle }) }
         });
+        this.commandManager.execute(new AddConnectionCommand(this.diagram, connection));
+        this.requestTool('select');
+        this.selection.select([], [connection]);
+        return connection;
     }
 
-    handleCanvasDoubleClick({ point, target }) {
-        const shapeElement = target.closest('.shape');
-        if (shapeElement) {
-            const shapeId = shapeElement.dataset.id;
-            const shape = this.diagram.getShape(shapeId);
-
-            if (shape && this.textEditor) {
-                this.textEditor.startEditing(shape, 'name');
-            }
-        }
+    /** Create a shape centred on a point */
+    createShape(toolId, x, y) {
+        const ShapeClass = this.plugin.getShape(toolId);
+        if (!ShapeClass) return null;
+        const shape = ShapeFactory.create(toolId, { diagramType: this.plugin.id });
+        shape.x = snapToGrid(x - shape.width / 2, GRID);
+        shape.y = snapToGrid(y - shape.height / 2, GRID);
+        if (toolId === 'activation') this.centreOnLifeline(shape);
+        this.commandManager.execute(new AddShapeCommand(this.diagram, shape, shape.isContainer ? 0 : null));
+        this.requestTool('select');
+        this.selection.select([shape]);
+        return shape;
     }
 
-    startDrag(point, originalEvent) {
-        if (this.selectionManager.getSelectedShapes().length === 0) return;
-
-        this.isDragging = true;
-        this.state = 'dragging';
-        this.dragStartPoint = point.clone ? point.clone() : new Point(point.x, point.y);
-        
-        // Store original positions for undo/redo
-        this.dragStartPositions = this.selectionManager.getSelectedShapes().map(shape => ({
-            shape,
-            x: shape.x,
-            y: shape.y
-        }));
-
-        this.canvas.setCursor('move');
+    /** An activation bar dropped near a lifeline lands on it */
+    centreOnLifeline(bar) {
+        const centre = bar.getBounds().centerX;
+        const near = this.diagram.getShapes()
+            .filter(s => typeof s.lifelineLength === 'number' && Math.abs(s.getBounds().centerX - centre) < 40)
+            .sort((a, b) => Math.abs(a.getBounds().centerX - centre) - Math.abs(b.getBounds().centerX - centre))[0];
+        if (near) bar.x = near.getBounds().centerX - bar.width / 2;
     }
 
-    doDrag(point) {
-        if (!this.dragStartPoint) return;
+    // ------------------------------------------------------------ keyboard
 
-        const dx = point.x - this.dragStartPoint.x;
-        const dy = point.y - this.dragStartPoint.y;
+    keyDown(e) {
+        if (isTyping(e.target) || document.querySelector('dialog[open]')) return;
+        const key = e.key.toLowerCase();
 
-        // Move selected shapes (visual only, command on mouse up)
-        this.selectionManager.getSelectedShapes().forEach(shape => {
-            shape.move(dx, dy);
-        });
-
-        // Update connections
-        this.diagram.getConnections().forEach(conn => conn.updateElement());
-
-        this.dragStartPoint = point.clone ? point.clone() : new Point(point.x, point.y);
-    }
-
-    handleMouseUp(e) {
-        if (this.isDragging && this.state === 'dragging') {
-            this.endDrag();
-        }
-        if (this.isResizing && this.state === 'resizing') {
-            this.endResize();
-        }
-        if (this.draggingEndpoint && this.state === 'dragging-endpoint') {
-            // Get target element under mouse
-            const point = this.canvas.screenToSVG(e.clientX, e.clientY);
-            const target = document.elementFromPoint(e.clientX, e.clientY);
-            this.endEndpointDrag(point, target);
-        }
-    }
-
-    endDrag() {
-        // Create undo command for the total movement
-        if (this.dragStartPositions && this.dragStartPositions.length > 0) {
-            const shapes = this.dragStartPositions.map(p => p.shape);
-            
-            // Calculate total delta from original position
-            const firstShape = shapes[0];
-            const originalPos = this.dragStartPositions[0];
-            const totalDx = firstShape.x - originalPos.x;
-            const totalDy = firstShape.y - originalPos.y;
-            
-            // Only create command if there was actual movement
-            if (totalDx !== 0 || totalDy !== 0) {
-                const command = new MoveShapesCommand(shapes, totalDx, totalDy);
-                // Don't execute since we already moved visually - just add to history
-                this.commandManager.addToHistory(command);
-                
-                // Emit shape updated event for connections
-                shapes.forEach(shape => {
-                    this.eventBus.emit(Events.SHAPE_UPDATED, { shape, property: 'position' });
-                });
-            }
-        }
-        
-        this.isDragging = false;
-        this.state = 'idle';
-        this.dragStartPoint = null;
-        this.dragStartPositions = null;
-
-        if (this.currentTool === 'select') {
-            this.canvas.setCursor('select');
-        }
-    }
-
-    handleKeyDown(e) {
-        // Delete selected
-        if (e.key === 'Delete' || e.key === 'Backspace') {
-            const selectedShapes = this.selectionManager.getSelectedShapes();
-            selectedShapes.forEach(shape => {
-                const command = new RemoveShapeCommand(this.diagram, shape);
-                this.commandManager.execute(command);
-            });
-            this.selectionManager.clearSelection();
-        }
-
-        // Undo
-        if (e.key === 'z' && (e.ctrlKey || e.metaKey)) {
-            if (e.shiftKey) {
-                this.commandManager.redo();
-            } else {
-                this.commandManager.undo();
-            }
+        if (e.ctrlKey || e.metaKey) {
+            const action = {
+                z: e.shiftKey ? 'redo' : 'undo', y: 'redo', a: 'selectAll', c: 'copy', x: 'cut', v: 'paste',
+                d: 'duplicate', s: 'save', o: 'open', e: 'export'
+            }[key];
+            // Leave copying of selected page text to the browser
+            if (!action || (key === 'c' && String(getSelection()))) return;
             e.preventDefault();
+            this.eventBus.emit(Events.APP_ACTION, { action });
+            return;
         }
+        if (e.altKey) return;
 
-        // Redo (Ctrl+Y)
-        if (e.key === 'y' && (e.ctrlKey || e.metaKey)) {
-            this.commandManager.redo();
+        const onButton = e.target.closest?.('button');
+        const actions = {
+            Delete: 'delete', Backspace: 'delete', F2: 'editText', Enter: onButton ? null : 'editText',
+            '+': 'zoomIn', '=': 'zoomIn', '-': 'zoomOut', 0: 'zoomReset', 1: 'fit', '?': 'help'
+        };
+        if (actions[e.key]) {
             e.preventDefault();
+            this.eventBus.emit(Events.APP_ACTION, { action: actions[e.key] });
+            return;
         }
-
-        // Escape - cancel current action
         if (e.key === 'Escape') {
-            this.resetState();
-            this.selectionManager.clearSelection();
+            if (this.gesture || this.connecting) this.cancel();
+            else this.selection.clear();
+            if (this.tool !== 'select') this.requestTool('select');
+            return;
         }
+        const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+        if (arrow) {
+            const shapes = this.diagram.withContents(this.selection.getShapes());
+            if (!shapes.length) return;
+            e.preventDefault();
+            const step = e.shiftKey ? GRID : 1;
+            this.commandManager.execute(new MoveShapesCommand(this.diagram, shapes, arrow[0] * step, arrow[1] * step));
+            return;
+        }
+        const tool = { v: 'select', h: 'pan' }[key]
+            || [...this.plugin.getShapeTools(), ...this.plugin.getConnectorTools()].find(t => t.shortcut?.toLowerCase() === key)?.type;
+        if (tool) this.requestTool(tool);
+    }
 
-        // Tool shortcuts
-        if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-            switch (e.key.toLowerCase()) {
-                case 'v':
-                    this.eventBus.emit(Events.TOOL_SELECTED, { toolId: 'select' });
-                    break;
-                case 'h':
-                    this.eventBus.emit(Events.TOOL_SELECTED, { toolId: 'pan' });
-                    break;
-            }
+    // ------------------------------------------------------------ actions
+
+    act(action) {
+        const shapes = this.selection.getShapes();
+        const connections = this.selection.getConnections();
+        switch (action) {
+            case 'undo': this.cancel(); this.commandManager.undo(); break;
+            case 'redo': this.cancel(); this.commandManager.redo(); break;
+            case 'delete': this.deleteElements(shapes, connections); break;
+            case 'selectAll': this.selection.select(this.diagram.getShapes(), this.diagram.getConnections()); break;
+            case 'copy': this.copy(); break;
+            case 'cut': if (this.copy()) this.deleteElements(shapes, connections); break;
+            case 'paste': this.paste(); break;
+            case 'duplicate': if (this.copy()) this.paste(); break;
+            case 'editText': if (this.selection.only) this.textEditor.start(this.selection.only); break;
+            case 'bringToFront': this.reorder(shapes, true); break;
+            case 'sendToBack': this.reorder(shapes, false); break;
+            case 'arrange': this.arrange(); break;
+            case 'distributeX': this.distribute(shapes, 'x', 'width'); break;
+            case 'distributeY': this.distribute(shapes, 'y', 'height'); break;
+            default: if (action.startsWith('align')) this.align(shapes, action);
         }
     }
 
-    handleKeyUp(e) {
-        // Handle key up if needed
+    deleteElements(shapes, connections) {
+        this.cancel();
+        const ids = new Set(shapes.map(s => s.id));
+        const loose = connections.filter(c => !ids.has(c.source.shapeId) && !ids.has(c.target.shapeId));
+        const commands = [
+            ...loose.map(c => new RemoveConnectionCommand(this.diagram, c)),
+            ...shapes.map(s => new RemoveShapeCommand(this.diagram, s))
+        ];
+        if (!commands.length) return;
+        this.commandManager.execute(commands.length === 1 ? commands[0] : new CompositeCommand(commands, `Delete ${commands.length} elements`));
     }
 
-    handleShapeAdded({ shape }) {
-        // Render the shape when added
-        const plugin = this.pluginRegistry.getActive();
-        if (plugin) {
-            shape.render(this.canvas.getShapeLayer());
-        } else {
-            shape.render(this.canvas.getShapeLayer());
+    /** Copies the selected shapes, what they contain, and connectors between them */
+    copy() {
+        const picked = new Set(this.diagram.withContents(this.selection.getShapes()));
+        if (!picked.size) return false;
+        const shapes = this.diagram.getShapes().filter(s => picked.has(s));
+        this.clipboard = {
+            type: this.diagram.type,
+            shapes: shapes.map(s => s.toJSON()),
+            connections: this.diagram.getConnectionsWithin(shapes).map(c => c.toJSON())
+        };
+        this.pasteCount = 0;
+        return true;
+    }
+
+    paste() {
+        if (!this.clipboard) return;
+        if (this.clipboard.type !== this.diagram.type) {
+            this.notify('Copied elements can only be pasted into the same type of diagram.', 'warning');
+            return;
         }
+        const offset = GRID * ++this.pasteCount;
+        const ids = new Map(this.clipboard.shapes.map(s => [s.id, generateId('shape')]));
+        const shapes = this.clipboard.shapes.map(s => ShapeFactory.fromJSON(s, { id: ids.get(s.id), x: s.x + offset, y: s.y + offset }));
+        const connections = this.clipboard.connections.map(c => Connection.fromJSON(c, {
+            id: generateId('conn'),
+            source: { ...c.source, shapeId: ids.get(c.source.shapeId) },
+            target: { ...c.target, shapeId: ids.get(c.target.shapeId) },
+            waypoints: c.waypoints.map(p => ({ x: p.x + offset, y: p.y + offset }))
+        }));
+        this.insert(shapes, connections, 'Paste');
+        this.selection.select(shapes, connections);
     }
 
-    resetState() {
-        this.state = 'idle';
-        this.isDragging = false;
-        this.dragStartPoint = null;
-        this.resetConnectionState();
+    /** Add ready-made elements as one undoable step */
+    insert(shapes, connections, description) {
+        this.commandManager.execute(new CompositeCommand([
+            ...shapes.map(s => new AddShapeCommand(this.diagram, s)),
+            ...connections.map(c => new AddConnectionCommand(this.diagram, c))
+        ], description));
     }
 
-    resetConnectionState() {
-        this.connectionSource = null;
-        this.connectionSourceY = null;
-        this.state = 'idle';
+    reorder(shapes, toFront) {
+        if (!shapes.length) return;
+        const ordered = this.diagram.getShapes().filter(s => shapes.includes(s));
+        const top = this.diagram.shapes.size - 1;
+        const commands = (toFront ? ordered : ordered.reverse()).map(s => new ReorderShapeCommand(this.diagram, s, toFront ? top : 0));
+        this.commandManager.execute(new CompositeCommand(commands, toFront ? 'Bring to front' : 'Send to back'));
+    }
 
-        // Remove preview line and tooltip
-        this.removeConnectionPreview();
+    /** New place for a shape, taking what it carries along */
+    #targets(shape, x, y) {
+        const dx = x - shape.x;
+        const dy = y - shape.y;
+        return this.diagram.withContents([shape]).map(s => ({ shape: s, x: s.x + dx, y: s.y + dy }));
+    }
 
-        const preview = document.getElementById('connection-preview');
-        if (preview) preview.style.display = 'none';
+    /** Selected shapes that don't already move with another selected shape */
+    #independent(shapes) { return shapes.filter(s => !shapes.some(o => o !== s && o.carries(s))); }
+
+    align(selected, mode) {
+        const shapes = this.#independent(selected);
+        if (shapes.length < 2) return;
+        const all = shapes.map(s => s.getBounds()).reduce((a, b) => a.union(b));
+        const place = {
+            alignLeft: () => [all.left, null],
+            alignCenter: (s) => [Math.round(all.centerX - s.width / 2), null],
+            alignRight: (s) => [all.right - s.width, null],
+            alignTop: () => [null, all.top],
+            alignMiddle: (s) => [null, Math.round(all.centerY - s.height / 2)],
+            alignBottom: (s) => [null, all.bottom - s.height]
+        }[mode];
+        this.commandManager.execute(new SetPositionsCommand(shapes.flatMap(s => {
+            const [x, y] = place(s);
+            return this.#targets(s, x ?? s.x, y ?? s.y);
+        }), 'Align'));
+    }
+
+    distribute(selected, axis, size) {
+        const shapes = this.#independent(selected).sort((a, b) => a[axis] - b[axis]);
+        if (shapes.length < 3) return;
+        const last = shapes.at(-1);
+        const used = shapes.reduce((sum, s) => sum + s[size], 0);
+        const gap = (last[axis] + last[size] - shapes[0][axis] - used) / (shapes.length - 1);
+        let at = shapes[0][axis];
+        this.commandManager.execute(new SetPositionsCommand(shapes.flatMap(s => {
+            const to = Math.round(at);
+            at += s[size] + gap;
+            return axis === 'x' ? this.#targets(s, to, s.y) : this.#targets(s, s.x, to);
+        }), 'Distribute'));
+    }
+
+    arrange() {
+        const targets = arrange(this.diagram);
+        if (!targets.length) {
+            this.notify('Add at least two elements to arrange them.');
+            return;
+        }
+        // Old bend points make no sense in the new layout
+        const bent = this.diagram.getConnections().filter(c => c.waypoints.length);
+        this.commandManager.execute(new CompositeCommand([
+            ...bent.map(c => new UpdateWaypointsCommand(c, c.waypoints, [])),
+            new SetPositionsCommand(targets)
+        ], 'Arrange'));
+        this.eventBus.emit(Events.APP_ACTION, { action: 'fit' });
+    }
+
+    // ------------------------------------------------------------ context menu
+
+    contextMenu({ target, clientX, clientY }) {
+        this.cancel();
+        const shape = this.shapeAt(target);
+        const connection = shape ? null : this.connectionAt(target);
+        const element = shape || connection;
+        if (!element) this.selection.clear();
+        else if (!this.selection.has(element)) this.selection.select(shape ? [shape] : [], connection ? [connection] : []);
+
+        const key = (c) => (isMac ? `⌘${c}` : `Ctrl+${c}`);
+        const noShapes = this.selection.shapes.size === 0;
+        const paste = { action: 'paste', label: 'Paste', shortcut: key('V'), disabled: !this.clipboard };
+        const items = element ? [
+            { action: 'editText', label: 'Edit text', shortcut: 'Enter', disabled: !this.selection.only },
+            null,
+            { action: 'cut', label: 'Cut', shortcut: key('X'), disabled: noShapes },
+            { action: 'copy', label: 'Copy', shortcut: key('C'), disabled: noShapes },
+            paste,
+            { action: 'duplicate', label: 'Duplicate', shortcut: key('D'), disabled: noShapes },
+            null,
+            { action: 'bringToFront', label: 'Bring to front', disabled: noShapes },
+            { action: 'sendToBack', label: 'Send to back', disabled: noShapes },
+            null,
+            { action: 'delete', label: 'Delete', shortcut: isMac ? '⌫' : 'Del', danger: true }
+        ] : [
+            paste,
+            { action: 'selectAll', label: 'Select all', shortcut: key('A'), disabled: this.diagram.isEmpty() },
+            null,
+            { action: 'arrange', label: 'Arrange automatically', disabled: this.diagram.isEmpty() },
+            { action: 'fit', label: 'Fit to screen', shortcut: '1' }
+        ];
+        this.eventBus.emit(Events.SHOW_CONTEXT_MENU, { items, x: clientX, y: clientY });
     }
 }
+

@@ -69,8 +69,6 @@ export class CommandManager {
             if (this.undoStack.length > this.maxHistory) {
                 this.undoStack.shift();
             }
-
-            this.eventBus.emit(Events.COMMAND_EXECUTED, command);
             this.eventBus.emit(Events.HISTORY_CHANGED, this.getState());
             this.eventBus.emit(Events.DIAGRAM_MODIFIED, {});
 
@@ -111,8 +109,6 @@ export class CommandManager {
         try {
             command.undo();
             this.redoStack.push(command);
-
-            this.eventBus.emit(Events.COMMAND_UNDONE, command);
             this.eventBus.emit(Events.HISTORY_CHANGED, this.getState());
             this.eventBus.emit(Events.DIAGRAM_MODIFIED, {});
 
@@ -137,8 +133,6 @@ export class CommandManager {
         try {
             command.execute();
             this.undoStack.push(command);
-
-            this.eventBus.emit(Events.COMMAND_REDONE, command);
             this.eventBus.emit(Events.HISTORY_CHANGED, this.getState());
             this.eventBus.emit(Events.DIAGRAM_MODIFIED, {});
 
@@ -170,6 +164,27 @@ export class CommandManager {
                 : null,
             historyLength: this.undoStack.length
         };
+    }
+
+    /**
+     * Detach the current undo/redo history (each diagram tab keeps its own)
+     * @returns {{undoStack: Command[], redoStack: Command[]}}
+     */
+    takeHistory() {
+        const history = { undoStack: this.undoStack, redoStack: this.redoStack };
+        this.undoStack = [];
+        this.redoStack = [];
+        return history;
+    }
+
+    /**
+     * Restore a history previously returned by takeHistory()
+     * @param {{undoStack: Command[], redoStack: Command[]}} [history]
+     */
+    restoreHistory(history) {
+        this.undoStack = history?.undoStack || [];
+        this.redoStack = history?.redoStack || [];
+        this.eventBus.emit(Events.HISTORY_CHANGED, this.getState());
     }
 
     clear() {
