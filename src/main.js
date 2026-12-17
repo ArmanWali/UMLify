@@ -1,35 +1,29 @@
 /**
- * UMLify - Main Application Entry Point
- * Initializes all components and starts the application.
+ * UMLify - application setup.
  *
- * The app keeps one Diagram per diagram type (one per header tab), each with
- * its own undo history and viewport. The whole set is the "workspace": it is
- * autosaved to localStorage and saved to / opened from .uml.json files.
+ * The app keeps one Diagram per type (one per tab), each with its own undo
+ * history and view. Together they are the workspace, which is kept in the
+ * browser automatically and saved to or opened from .uml.json files.
  */
 
-// Core imports
 import { EventBus, Events } from './core/EventBus.js';
 import { CommandManager } from './core/CommandManager.js';
 import { PluginRegistry } from './core/PluginRegistry.js';
-
-// Model
 import { Diagram } from './model/Diagram.js';
-
-// Canvas
-import { SVGCanvas } from './canvas/SVGCanvas.js';
+import { FILE_FORMAT, FILE_VERSION, readWorkspace } from './model/migrate.js';
+import { SVGCanvas, isMac } from './canvas/SVGCanvas.js';
 import { SelectionManager } from './canvas/SelectionManager.js';
 import { InteractionController } from './canvas/InteractionController.js';
 import { ResizeHandleManager } from './canvas/ResizeHandleManager.js';
 import { TextEditor } from './canvas/TextEditor.js';
-
-// UI
-import { Toolbar } from './ui/Toolbar.js';
+import { Toolbox } from './ui/Toolbox.js';
+import { DiagramTabs } from './ui/DiagramTabs.js';
 import { PropertiesPanel } from './ui/PropertiesPanel.js';
-import { DiagramSelector } from './ui/DiagramSelector.js';
 import { Toast } from './ui/Toast.js';
 import { ContextMenu } from './ui/ContextMenu.js';
+import { buildSVG, toSVGBlob, toPNGBlob, toPDFBlob } from './export.js';
+import { buildExample } from './examples.js';
 
-// Plugins
 import { SequencePlugin } from './plugins/sequence/SequencePlugin.js';
 import { ClassPlugin } from './plugins/class/ClassPlugin.js';
 import { UseCasePlugin } from './plugins/usecase/UseCasePlugin.js';
@@ -40,550 +34,353 @@ import { ComponentPlugin } from './plugins/component/ComponentPlugin.js';
 import { PackagePlugin } from './plugins/package/PackagePlugin.js';
 
 const STORAGE_KEY = 'umlify-workspace';
-const LEGACY_STORAGE_KEY = 'umlify-diagram';
-const FILE_FORMAT = 'umlify-workspace';
-const FILE_VERSION = 2;
-const AUTOSAVE_DELAY = 800;
+const OLD_STORAGE_KEY = 'umlify-diagram';
+const THEME_KEY = 'umlify-theme';
+const $ = (id) => document.getElementById(id);
 
-/**
- * UMLify Application
- */
 class UMLifyApp {
     constructor() {
-        // Core singletons
         this.eventBus = EventBus.getInstance();
         this.commandManager = CommandManager.getInstance();
-        this.pluginRegistry = PluginRegistry.getInstance();
+        this.registry = PluginRegistry.getInstance();
+        this.#registerPlugins();
 
-        // Workspace: one diagram per diagram type
-        this.workspaceName = 'Untitled';
+        this.name = 'Untitled';
         this.diagrams = new Map();
         this.histories = new Map();
-        this.activeType = 'sequence';
+        this.activeType = 'class';
         this.mounted = false;
-        this.dirty = false;
-        this.autosaveTimer = null;
+        this.dirty = false; // changed since the last file save
+        this.saveTimer = 0;
+        const restored = this.#restore();
+        this.diagram = this.#diagramFor(this.activeType);
 
-        this.diagram = this.getOrCreateDiagram(this.activeType);
-
-        this.init();
-    }
-
-    init() {
-        this.registerPlugins();
-
-        // Canvas
-        this.canvas = new SVGCanvas('#canvas-container', '#canvas');
-        this.selectionManager = new SelectionManager();
-        this.interactionController = new InteractionController(this.canvas, this.diagram, this.selectionManager);
-        this.resizeHandleManager = new ResizeHandleManager(this.canvas, this.selectionManager);
+        this.canvas = new SVGCanvas($('canvas'));
+        this.selection = new SelectionManager();
         this.textEditor = new TextEditor(this.canvas);
-        this.interactionController.setTextEditor(this.textEditor);
-
-        // UI components
-        this.toolbar = new Toolbar();
-        this.propertiesPanel = new PropertiesPanel();
-        this.diagramSelector = new DiagramSelector();
+        this.controller = new InteractionController({
+            canvas: this.canvas, diagram: this.diagram, selection: this.selection, textEditor: this.textEditor
+        });
+        this.handles = new ResizeHandleManager(this.canvas, this.selection);
         this.toast = new Toast();
+        this.toolbox = new Toolbox(this.canvas);
+        this.tabs = new DiagramTabs();
+        this.panel = new PropertiesPanel(() => this.diagram);
         this.contextMenu = new ContextMenu();
 
-        this.setupEventListeners();
-        this.setupHeaderButtons();
-
-        // Bring back the last session, then show its active tab
-        const restored = this.restoreFromBrowser();
-        this.diagramSelector.selectDiagram(this.activeType);
-        this.updateNameField();
-        this.updateTitle();
-        if (restored) {
-            this.notify('Restored your last session');
-        }
+        this.#listen();
+        this.#wireInterface();
+        this.registry.activate(this.activeType);
+        this.#updateName();
+        if (restored) this.notify('Your last session is back');
     }
 
-    registerPlugins() {
-        this.pluginRegistry.register(new SequencePlugin());
-        this.pluginRegistry.register(new ClassPlugin());
-        this.pluginRegistry.register(new UseCasePlugin());
-        this.pluginRegistry.register(new StatePlugin());
-        this.pluginRegistry.register(new ActivityPlugin());
-        this.pluginRegistry.register(new ERDPlugin());
-        this.pluginRegistry.register(new ComponentPlugin());
-        this.pluginRegistry.register(new PackagePlugin());
+    /** To add a diagram type, write a plugin and register it here */
+    #registerPlugins() {
+        [SequencePlugin, ClassPlugin, UseCasePlugin, StatePlugin, ActivityPlugin, ERDPlugin, ComponentPlugin, PackagePlugin]
+            .forEach(Plugin => this.registry.register(new Plugin()));
     }
 
-    notify(message, type = 'info') {
-        this.eventBus.emit(Events.NOTIFY, { message, type });
-    }
+    notify(message, type = 'info') { this.eventBus.emit(Events.NOTIFY, { message, type }); }
 
-    // ------------------------------------------------------------------
-    // Diagrams per tab
-    // ------------------------------------------------------------------
+    // ------------------------------------------------------------ diagrams
 
-    getOrCreateDiagram(type) {
-        if (!this.diagrams.has(type)) {
-            this.diagrams.set(type, new Diagram({ type, name: this.workspaceName }));
-        }
+    #diagramFor(type) {
+        if (!this.diagrams.has(type)) this.diagrams.set(type, new Diagram({ type, name: this.name }));
         return this.diagrams.get(type);
     }
 
-    /**
-     * Draw a diagram's shapes and connections on the canvas
-     */
-    mountDiagram(diagram) {
-        diagram.getShapes().forEach(shape => shape.mount(this.canvas.getShapeLayer()));
-        diagram.getConnections().forEach(conn => conn.render(this.canvas.getConnectionLayer()));
+    #mount() {
+        this.canvas.clear();
+        this.diagram.getShapes().forEach(s => s.render(this.canvas.layerFor(s)));
+        this.diagram.getConnections().forEach(c => c.render(this.canvas.connectionLayer));
         this.mounted = true;
     }
 
-    /**
-     * Remove a diagram's elements from the canvas (the model is kept)
-     */
-    unmountDiagram(diagram) {
-        diagram.getConnections().forEach(conn => conn.remove());
-        diagram.getShapes().forEach(shape => shape.remove());
-        this.canvas.clearAll();
+    #unmount() {
+        this.textEditor.cancel();
+        this.controller.cancel();
+        this.selection.clear();
+        [...this.diagram.getShapes(), ...this.diagram.getConnections()].forEach(e => e.remove());
         this.mounted = false;
     }
 
-    /**
-     * Show the diagram for a type, keeping the previous one's history and view
-     * @param {string} type
-     */
-    switchDiagram(type) {
+    /** Show the diagram of a type; the previous one keeps its history and view */
+    show(type) {
         if (this.mounted && type === this.activeType) return;
-
-        this.textEditor.cancelEditing();
-        this.selectionManager.clearSelection();
-
         if (this.mounted) {
+            this.textEditor.finish();
             this.diagram.viewport = this.canvas.getViewport();
             this.histories.set(this.activeType, this.commandManager.takeHistory());
-            this.unmountDiagram(this.diagram);
+            this.#unmount();
         }
-
         this.activeType = type;
-        this.diagram = this.getOrCreateDiagram(type);
-        this.interactionController.setDiagram(this.diagram);
-        this.mountDiagram(this.diagram);
+        this.diagram = this.#diagramFor(type);
+        this.controller.setDiagram(this.diagram);
+        this.#mount();
         this.canvas.setViewport(this.diagram.viewport);
         this.commandManager.restoreHistory(this.histories.get(type));
-        this.scheduleAutosave();
+        this.#contentChanged();
+        this.#saveSoon();
     }
 
-    // ------------------------------------------------------------------
-    // Events
-    // ------------------------------------------------------------------
-
-    setupEventListeners() {
-        this.eventBus.on(Events.DIAGRAM_TYPE_CHANGED, ({ pluginId }) => this.switchDiagram(pluginId));
-
-        this.eventBus.on(Events.HISTORY_CHANGED, this.updateUndoRedoButtons.bind(this));
-
-        this.eventBus.on(Events.DIAGRAM_MODIFIED, () => {
-            this.dirty = true;
-            this.updateTitle();
-            this.scheduleAutosave();
-        });
-
-        // Draw connections when they are added (also on undo of a delete)
-        this.eventBus.on(Events.CONNECTION_ADDED, ({ connection, diagram }) => {
-            if (diagram !== this.diagram) return;
-            connection.render(this.canvas.getConnectionLayer());
-        });
-
-        // Keep attached connections in place when shapes move or resize
-        this.eventBus.on(Events.SHAPE_UPDATED, ({ shape }) => {
-            this.diagram.getConnectionsForShape(shape.id).forEach(conn => conn.updateElement());
-        });
-
-        // App-level actions from shortcuts and menus
-        this.eventBus.on(Events.APP_ACTION, ({ action }) => {
-            switch (action) {
-                case 'save': this.saveToFile(); break;
-                case 'open': this.openFilePicker(); break;
-                case 'export': this.toggleExportMenu(true); break;
-                case 'fit': this.canvas.fitToContent(); break;
-                default:
-            }
-        });
-
-        window.addEventListener('beforeunload', () => this.saveToBrowser());
-    }
-
-    setupHeaderButtons() {
-        const on = (id, fn) => document.getElementById(id)?.addEventListener('click', fn);
-
-        on('btn-undo', () => this.commandManager.undo());
-        on('btn-redo', () => this.commandManager.redo());
-        on('btn-save', () => this.saveToFile());
-        on('btn-open', () => this.openFilePicker());
-        on('btn-new', () => this.clearCurrentDiagram());
-
-        document.getElementById('file-open')?.addEventListener('change', (e) => {
-            const file = e.target.files?.[0];
-            e.target.value = '';
-            if (file) this.openFile(file);
-        });
-
-        // Diagram name
-        const nameInput = document.getElementById('diagram-name');
-        nameInput?.addEventListener('change', () => {
-            this.workspaceName = nameInput.value.trim() || 'Untitled';
-            this.diagrams.forEach(d => { d.name = this.workspaceName; });
-            this.updateNameField();
-            this.updateTitle();
-            this.scheduleAutosave();
-        });
-        nameInput?.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' || e.key === 'Escape') nameInput.blur();
-        });
-
-        // Export menu
-        const exportBtn = document.getElementById('btn-export');
-        const menu = document.getElementById('export-menu');
-        exportBtn?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.toggleExportMenu(menu.hidden);
-        });
-        menu?.querySelectorAll('[data-export]').forEach(item => {
-            item.addEventListener('click', () => {
-                this.toggleExportMenu(false);
-                if (item.dataset.export === 'png') this.exportPNG();
-                else this.exportSVG();
-            });
-        });
-        document.addEventListener('mousedown', (e) => {
-            if (menu && !menu.hidden && !e.target.closest('#export-dropdown')) this.toggleExportMenu(false);
-        });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && menu && !menu.hidden) this.toggleExportMenu(false);
-        });
-
-        this.updateUndoRedoButtons(this.commandManager.getState());
-    }
-
-    toggleExportMenu(open) {
-        const menu = document.getElementById('export-menu');
-        const btn = document.getElementById('btn-export');
-        if (!menu) return;
-        menu.hidden = !open;
-        btn?.setAttribute('aria-expanded', String(open));
-        if (open) menu.querySelector('.dropdown__item')?.focus();
-    }
-
-    updateUndoRedoButtons({ canUndo, canRedo, undoDescription, redoDescription }) {
-        const undoBtn = document.getElementById('btn-undo');
-        const redoBtn = document.getElementById('btn-redo');
-        if (undoBtn) {
-            undoBtn.disabled = !canUndo;
-            undoBtn.title = canUndo ? `Undo ${undoDescription} (Ctrl+Z)` : 'Undo (Ctrl+Z)';
+    /** Replace all diagrams with a saved workspace */
+    load(data) {
+        const { name, activeType, diagrams } = readWorkspace(data);
+        const loaded = new Map();
+        for (const [type, d] of Object.entries(diagrams)) {
+            if (this.registry.has(type)) loaded.set(type, Diagram.fromJSON({ ...d, type }));
         }
-        if (redoBtn) {
-            redoBtn.disabled = !canRedo;
-            redoBtn.title = canRedo ? `Redo ${redoDescription} (Ctrl+Y)` : 'Redo (Ctrl+Y)';
-        }
+        if (!loaded.size) throw new Error('The file has no diagrams UMLify can open.');
+
+        if (this.mounted) this.#unmount();
+        this.commandManager.clear();
+        this.histories.clear();
+        this.diagrams = loaded;
+        this.name = name;
+        this.activeType = loaded.has(activeType) ? activeType : loaded.keys().next().value;
     }
 
-    updateNameField() {
-        const nameInput = document.getElementById('diagram-name');
-        if (nameInput) nameInput.value = this.workspaceName;
+    toJSON() {
+        if (this.mounted) this.diagram.viewport = this.canvas.getViewport();
+        const diagrams = {};
+        this.diagrams.forEach((diagram, type) => {
+            diagram.name = this.name;
+            if (!diagram.isEmpty() || type === this.activeType) diagrams[type] = diagram.toJSON();
+        });
+        return { format: FILE_FORMAT, version: FILE_VERSION, name: this.name, activeType: this.activeType, savedAt: new Date().toISOString(), diagrams };
     }
 
-    updateTitle() {
-        document.title = `UMLify - ${this.workspaceName}${this.dirty ? ' *' : ''}`;
+    loadExample() {
+        const { shapes, connections } = buildExample(this.registry.getActive());
+        this.controller.insert(shapes, connections, 'Load example');
+        this.canvas.fit(this.diagram.getContentBounds());
     }
 
-    // ------------------------------------------------------------------
-    // New / clear
-    // ------------------------------------------------------------------
-
-    clearCurrentDiagram() {
+    clearDiagram() {
         if (this.diagram.isEmpty()) {
             this.notify('This diagram is already empty');
             return;
         }
-        // Clearing is a normal (undoable) delete of everything on this tab
-        this.interactionController.deleteElements(this.diagram.getShapes(), this.diagram.getConnections());
+        this.controller.deleteElements(this.diagram.getShapes(), this.diagram.getConnections());
         this.canvas.setViewport({ x: 0, y: 0, zoom: 1 });
-        this.notify('Diagram cleared. Press Ctrl+Z to undo.');
+        this.notify('Diagram cleared. Undo brings it back.');
     }
 
-    // ------------------------------------------------------------------
-    // Serialization
-    // ------------------------------------------------------------------
+    // ------------------------------------------------------------ events
 
-    toWorkspaceJSON() {
-        if (this.mounted) this.diagram.viewport = this.canvas.getViewport();
-        const diagrams = {};
-        this.diagrams.forEach((diagram, type) => {
-            if (!diagram.isEmpty() || type === this.activeType) {
-                diagram.name = this.workspaceName;
-                diagrams[type] = diagram.toJSON();
+    #listen() {
+        const on = (event, fn) => this.eventBus.on(event, fn);
+        on(Events.DIAGRAM_TYPE_CHANGED, ({ pluginId }) => this.show(pluginId));
+        on(Events.DIAGRAM_MODIFIED, () => {
+            this.dirty = true;
+            this.#updateName();
+            this.#contentChanged();
+            this.#saveSoon();
+        });
+
+        // Drawing of elements as they come and go, including through undo
+        on(Events.SHAPE_ADDED, ({ shape, diagram }) => {
+            if (diagram !== this.diagram || !this.mounted) return;
+            shape.render(this.canvas.layerFor(shape));
+            diagram.placeElement(shape);
+        });
+        on(Events.CONNECTION_ADDED, ({ connection, diagram }) => {
+            if (diagram === this.diagram && this.mounted) connection.render(this.canvas.connectionLayer);
+        });
+
+        // Connectors follow their shapes
+        on(Events.SHAPE_UPDATED, ({ shape }) => this.diagram.getConnectionsOf([shape]).forEach(c => c.updateElement()));
+        on(Events.SHAPES_MOVED, ({ shapes, dragging }) => {
+            // While dragging, connectors that move as a whole are only shifted
+            const whole = new Set(dragging?.within);
+            const shift = dragging && `translate(${dragging.dx}, ${dragging.dy})`;
+            whole.forEach(c => c.element?.setAttribute('transform', shift));
+            this.diagram.getConnectionsOf(shapes).forEach(c => { if (!whole.has(c)) c.updateElement(); });
+        });
+
+        on(Events.HISTORY_CHANGED, state => {
+            for (const [id, can, what, label] of [
+                ['btn-undo', state.canUndo, state.undoDescription, 'Undo'], ['btn-redo', state.canRedo, state.redoDescription, 'Redo']
+            ]) {
+                $(id).disabled = !can;
+                $(id).title = can ? `${label} ${what.charAt(0).toLowerCase()}${what.slice(1)}` : label;
             }
         });
-        return {
-            format: FILE_FORMAT,
-            version: FILE_VERSION,
-            name: this.workspaceName,
-            activeType: this.activeType,
-            savedAt: new Date().toISOString(),
-            diagrams
-        };
+        on(Events.CANVAS_VIEW_CHANGED, ({ zoom }) => {
+            $('zoom-level').textContent = `${Math.round(zoom * 100)}%`;
+            this.#saveSoon();
+        });
+        on('canvas:hint', ({ text }) => {
+            $('canvas-hint').hidden = !text;
+            $('canvas-hint').textContent = text || '';
+        });
+        on(Events.APP_ACTION, ({ action }) => this.#act(action));
+
+        window.addEventListener('pagehide', () => this.saveToBrowser());
+        document.addEventListener('visibilitychange', () => { if (document.hidden) this.saveToBrowser(); });
     }
 
-    /**
-     * Replace the workspace with saved data. Accepts the workspace format and
-     * single-diagram files written by earlier versions.
-     * @param {Object} data
-     * @returns {boolean} success
-     */
-    loadWorkspace(data) {
-        let diagramsData;
-        let activeType;
-        let name;
-
-        if (data && data.format === FILE_FORMAT && data.diagrams && typeof data.diagrams === 'object') {
-            diagramsData = data.diagrams;
-            activeType = data.activeType;
-            name = data.name;
-        } else if (data && Array.isArray(data.shapes) && data.type) {
-            // Single diagram (version 1 files)
-            diagramsData = { [data.type]: data };
-            activeType = data.type;
-            name = data.name;
-        } else {
-            throw new Error('This file is not a UMLify diagram.');
-        }
-
-        const loaded = new Map();
-        for (const [type, diagramData] of Object.entries(diagramsData)) {
-            if (!this.pluginRegistry.has(type)) continue;
-            loaded.set(type, Diagram.fromJSON({ ...diagramData, type }));
-        }
-        if (loaded.size === 0) {
-            throw new Error('The file has no diagrams this version of UMLify can open.');
-        }
-
-        // Swap in the loaded diagrams
-        this.textEditor?.cancelEditing();
-        this.selectionManager?.clearSelection();
-        if (this.mounted) this.unmountDiagram(this.diagram);
-        this.commandManager.clear();
-        this.histories.clear();
-        this.diagrams = loaded;
-        this.workspaceName = (name && String(name).trim()) || 'Untitled';
-        this.activeType = this.pluginRegistry.has(activeType) && loaded.has(activeType)
-            ? activeType
-            : loaded.keys().next().value;
-        this.diagram = this.getOrCreateDiagram(this.activeType);
-        return true;
+    #act(action) {
+        const { zoom } = this.canvas.view;
+        ({
+            save: () => this.saveToFile(),
+            open: () => $('file-open').click(),
+            export: () => this.#toggleExportMenu(true),
+            fit: () => this.canvas.fit(this.diagram.getContentBounds()),
+            zoomIn: () => this.canvas.zoomAt(zoom * 1.2),
+            zoomOut: () => this.canvas.zoomAt(zoom / 1.2),
+            zoomReset: () => this.canvas.zoomAt(1),
+            new: () => this.clearDiagram(),
+            example: () => this.loadExample(),
+            theme: () => this.#setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'),
+            panel: () => document.body.classList.toggle('panel-closed'),
+            help: () => $('help').showModal()
+        })[action]?.();
     }
 
-    // ------------------------------------------------------------------
-    // Browser storage (autosave)
-    // ------------------------------------------------------------------
+    #wireInterface() {
+        document.querySelectorAll('[data-action]').forEach(b => {
+            b.addEventListener('click', e => {
+                if (e.detail) b.blur(); // pointer clicks leave the keyboard to the canvas
+                this.eventBus.emit(Events.APP_ACTION, { action: b.dataset.action });
+            });
+        });
+        if (isMac) document.querySelectorAll('kbd').forEach(k => { k.textContent = k.textContent.replace('Ctrl', '⌘'); });
 
-    scheduleAutosave() {
-        clearTimeout(this.autosaveTimer);
-        this.autosaveTimer = setTimeout(() => this.saveToBrowser(), AUTOSAVE_DELAY);
+        $('file-open').addEventListener('change', e => {
+            const [file] = e.target.files;
+            e.target.value = '';
+            if (file) this.openFile(file);
+        });
+
+        const name = $('diagram-name');
+        name.addEventListener('change', () => {
+            this.name = name.value.trim() || 'Untitled';
+            this.#updateName();
+            this.#saveSoon();
+        });
+        name.addEventListener('keydown', e => { if (e.key === 'Enter') name.blur(); });
+
+        const menu = $('export-menu');
+        menu.addEventListener('click', e => {
+            const format = e.target.closest('[data-export]')?.dataset.export;
+            this.#toggleExportMenu(false);
+            if (format) this.export(format);
+        });
+        $('btn-export').addEventListener('click', () => this.#toggleExportMenu(menu.hidden));
+        window.addEventListener('pointerdown', e => { if (!e.target.closest('#export')) this.#toggleExportMenu(false); }, true);
+        window.addEventListener('keydown', e => { if (e.key === 'Escape') this.#toggleExportMenu(false); });
+
+        this.#setTheme(document.documentElement.dataset.theme, false);
+    }
+
+    #toggleExportMenu(open) {
+        $('export-menu').hidden = !open;
+        $('btn-export').setAttribute('aria-expanded', String(open));
+        if (open) $('export-menu').querySelector('button').focus();
+    }
+
+    #setTheme(theme, remember = true) {
+        document.documentElement.dataset.theme = theme;
+        document.querySelector('[data-action="theme"]').title = theme === 'dark' ? 'Light theme' : 'Dark theme';
+        if (remember) {
+            try { localStorage.setItem(THEME_KEY, theme); } catch { /* private mode: the choice just isn't kept */ }
+        }
+    }
+
+    #updateName() {
+        $('diagram-name').value = this.name;
+        document.title = `${this.name}${this.dirty ? ' •' : ''} - UMLify`;
+    }
+
+    #contentChanged() {
+        $('empty-state').hidden = !this.diagram.isEmpty();
+        $('empty-title').textContent = this.registry.getActive()?.name || '';
+        this.tabs.markContent(type => !(this.diagrams.get(type)?.isEmpty() ?? true));
+    }
+
+    // ------------------------------------------------------------ saving
+
+    #saveSoon() {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = setTimeout(() => this.saveToBrowser(), 600);
     }
 
     saveToBrowser() {
-        clearTimeout(this.autosaveTimer);
+        clearTimeout(this.saveTimer);
+        const status = $('save-status');
         try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(this.toWorkspaceJSON()));
-            const status = document.getElementById('status-saved');
-            if (status) {
-                const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                status.textContent = `Saved in browser ${time}`;
-            }
-        } catch (e) {
-            console.error('Autosave failed:', e);
-            const status = document.getElementById('status-saved');
-            if (status) status.textContent = 'Autosave failed';
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(this.toJSON()));
+            status.textContent = 'Saved in this browser';
+            status.classList.remove('is-error');
+        } catch (error) {
+            console.error('Autosave failed:', error);
+            status.textContent = 'Not saved. Use Save to keep a file.';
+            status.classList.add('is-error');
         }
     }
 
-    /**
-     * @returns {boolean} whether a previous session was restored
-     */
-    restoreFromBrowser() {
-        const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
-        if (!raw) return false;
+    /** @returns {boolean} whether there was something to bring back */
+    #restore() {
         try {
-            const data = JSON.parse(raw);
-            this.loadWorkspace(data);
-            const hasContent = Array.from(this.diagrams.values()).some(d => !d.isEmpty());
-            return hasContent;
-        } catch (e) {
-            console.warn('Could not restore the saved session:', e);
+            const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(OLD_STORAGE_KEY);
+            if (!raw) return false;
+            this.load(JSON.parse(raw));
+            return Array.from(this.diagrams.values()).some(d => !d.isEmpty());
+        } catch (error) {
+            console.warn('Could not restore the last session:', error);
             return false;
         }
     }
 
-    // ------------------------------------------------------------------
-    // Files
-    // ------------------------------------------------------------------
-
-    fileBaseName() {
-        return (this.workspaceName || 'diagram').replace(/[\\/:*?"<>|]+/g, '-').trim() || 'diagram';
-    }
-
-    download(blob, filename) {
-        const url = URL.createObjectURL(blob);
+    #download(blob, filename) {
         const a = document.createElement('a');
-        a.href = url;
+        a.href = URL.createObjectURL(blob);
         a.download = filename;
-        document.body.appendChild(a);
         a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
     }
+
+    get #fileName() { return this.name.replace(/[\\/:*?"<>|]+/g, '-'); }
 
     saveToFile() {
-        const json = JSON.stringify(this.toWorkspaceJSON(), null, 2);
-        this.download(new Blob([json], { type: 'application/json' }), `${this.fileBaseName()}.uml.json`);
-        this.saveToBrowser();
+        this.#download(new Blob([JSON.stringify(this.toJSON(), null, 2)], { type: 'application/json' }), `${this.#fileName}.uml.json`);
         this.dirty = false;
-        this.updateTitle();
-        this.notify('Saved all diagrams to a .uml.json file', 'success');
-    }
-
-    openFilePicker() {
-        document.getElementById('file-open')?.click();
+        this.#updateName();
+        this.notify('All diagrams saved to one file', 'success');
     }
 
     async openFile(file) {
-        const hasContent = Array.from(this.diagrams.values()).some(d => !d.isEmpty());
-        if (hasContent && this.dirty &&
-            !window.confirm('Opening a file replaces the diagrams in all tabs. Your current work is not saved to a file. Continue?')) {
+        const hasWork = Array.from(this.diagrams.values()).some(d => !d.isEmpty());
+        if (this.dirty && hasWork && !window.confirm('Opening a file replaces the diagrams in every tab. Continue without saving them to a file?')) return;
+        try {
+            this.load(JSON.parse(await file.text()));
+            this.dirty = false;
+            this.registry.activate(this.activeType);
+            this.canvas.fit(this.diagram.getContentBounds());
+            this.#updateName();
+            this.notify(`Opened ${file.name}`, 'success');
+        } catch (error) {
+            this.notify(error instanceof SyntaxError ? 'This file is not a UMLify diagram.' : error.message, 'error');
+        }
+    }
+
+    /** @param {'png'|'svg'|'pdf'} format */
+    async export(format) {
+        const built = buildSVG(this.diagram, this.canvas);
+        if (!built) {
+            this.notify('There is nothing to export yet. Add some shapes first.', 'warning');
             return;
         }
         try {
-            const data = JSON.parse(await file.text());
-            this.loadWorkspace(data);
-            this.dirty = false;
-            this.diagramSelector.selectDiagram(this.activeType);
-            this.updateNameField();
-            this.updateTitle();
-            this.saveToBrowser();
-            this.canvas.fitToContent();
-            this.diagram.viewport = this.canvas.getViewport();
-            this.notify(`Opened ${file.name}`, 'success');
-        } catch (e) {
-            console.error('Error opening file:', e);
-            this.notify(e instanceof SyntaxError ? 'That file is not valid JSON.' : e.message, 'error');
+            const blob = await { svg: toSVGBlob, png: toPNGBlob, pdf: toPDFBlob }[format](built);
+            this.#download(blob, `${this.#fileName}-${this.activeType}.${format}`);
+        } catch (error) {
+            console.error('Export failed:', error);
+            this.notify(`The ${format.toUpperCase()} could not be created.`, 'error');
         }
-    }
-
-    // ------------------------------------------------------------------
-    // Export
-    // ------------------------------------------------------------------
-
-    /**
-     * CSS needed to draw shapes outside the app (design tokens + shape styles)
-     */
-    collectExportCSS() {
-        const rules = [];
-        for (const sheet of Array.from(document.styleSheets)) {
-            const href = sheet.href || '';
-            const isShapes = href.endsWith('shapes.css');
-            const isMain = href.endsWith('main.css');
-            if (!isShapes && !isMain) continue;
-            let cssRules;
-            try { cssRules = sheet.cssRules; } catch (e) { continue; }
-            for (const rule of Array.from(cssRules)) {
-                if (isShapes || (rule.selectorText && rule.selectorText.includes(':root'))) {
-                    rules.push(rule.cssText);
-                }
-            }
-        }
-        return rules.join('\n');
-    }
-
-    /**
-     * Standalone SVG of the current diagram, cropped to its content
-     * @returns {{svg: SVGSVGElement, width: number, height: number}|null}
-     */
-    buildExportSVG() {
-        const bbox = this.canvas.getContentBBox();
-        if (!bbox) {
-            this.notify('Nothing to export yet. Add some shapes first.', 'warning');
-            return null;
-        }
-        const ns = 'http://www.w3.org/2000/svg';
-        const pad = 24;
-        const width = Math.ceil(bbox.width + pad * 2);
-        const height = Math.ceil(bbox.height + pad * 2);
-
-        const svg = document.createElementNS(ns, 'svg');
-        svg.setAttribute('xmlns', ns);
-        svg.setAttribute('width', width);
-        svg.setAttribute('height', height);
-        svg.setAttribute('viewBox', `${bbox.x - pad} ${bbox.y - pad} ${width} ${height}`);
-        svg.setAttribute('font-family', 'Inter, -apple-system, Segoe UI, Roboto, sans-serif');
-
-        const style = document.createElementNS(ns, 'style');
-        style.textContent = this.collectExportCSS();
-        svg.appendChild(style);
-
-        // Arrowhead markers only (not the grid patterns)
-        const defs = this.canvas.svg.querySelector('defs').cloneNode(true);
-        defs.querySelectorAll('pattern').forEach(p => p.remove());
-        svg.appendChild(defs);
-
-        const bg = document.createElementNS(ns, 'rect');
-        bg.setAttribute('x', bbox.x - pad);
-        bg.setAttribute('y', bbox.y - pad);
-        bg.setAttribute('width', width);
-        bg.setAttribute('height', height);
-        bg.setAttribute('fill', '#ffffff');
-        svg.appendChild(bg);
-
-        for (const layer of [this.canvas.getConnectionLayer(), this.canvas.getShapeLayer()]) {
-            const clone = layer.cloneNode(true);
-            clone.removeAttribute('id');
-            clone.querySelectorAll('.connection-point, .connector__handles, .connector__hitarea, .lifeline-hit').forEach(n => n.remove());
-            clone.querySelectorAll('.shape--selected, .shape--hovered, .shape--connecting, .connector--selected, .is-editing')
-                .forEach(n => n.classList.remove('shape--selected', 'shape--hovered', 'shape--connecting', 'connector--selected', 'is-editing'));
-            svg.appendChild(clone);
-        }
-        return { svg, width, height };
-    }
-
-    exportSVG() {
-        const result = this.buildExportSVG();
-        if (!result) return;
-        const markup = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(result.svg);
-        this.download(new Blob([markup], { type: 'image/svg+xml' }), `${this.fileBaseName()}-${this.activeType}.svg`);
-    }
-
-    exportPNG(scale = 2) {
-        const result = this.buildExportSVG();
-        if (!result) return;
-        const markup = new XMLSerializer().serializeToString(result.svg);
-        const img = new Image();
-        img.onload = () => {
-            const canvas = document.createElement('canvas');
-            canvas.width = result.width * scale;
-            canvas.height = result.height * scale;
-            const ctx = canvas.getContext('2d');
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-            canvas.toBlob(blob => {
-                if (blob) this.download(blob, `${this.fileBaseName()}-${this.activeType}.png`);
-                else this.notify('PNG export failed', 'error');
-            }, 'image/png');
-        };
-        img.onerror = () => this.notify('PNG export failed', 'error');
-        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(markup);
     }
 }
 
-// Initialize app when DOM is ready
-document.addEventListener('DOMContentLoaded', () => {
-    window.umlify = new UMLifyApp();
-});
-
-export { UMLifyApp };
+window.umlify = new UMLifyApp();

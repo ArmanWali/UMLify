@@ -1,195 +1,51 @@
 /**
- * ResizeHandleManager - Renders and manages resize handles for selected shapes
+ * ResizeHandleManager - frame and handles around a single selected shape.
+ * Handles keep the same size on screen at every zoom level.
  */
 
 import { EventBus, Events } from '../core/EventBus.js';
-import { Point } from '../utils/geometry.js';
+import { svgEl } from '../shapes/draw.js';
+
+const CURSORS = { nw: 'nwse', se: 'nwse', ne: 'nesw', sw: 'nesw', n: 'ns', s: 'ns', e: 'ew', w: 'ew', lifeline: 'ns' };
 
 export class ResizeHandleManager {
-    constructor(canvas, selectionManager) {
+    constructor(canvas, selection) {
         this.canvas = canvas;
-        this.selectionManager = selectionManager;
-        this.eventBus = EventBus.getInstance();
+        this.selection = selection;
+        this.group = null;
 
-        this.handleSize = 8;
-        this.handles = [];
-        this.activeHandle = null;
-        this.handleGroup = null;
-
-        this.init();
+        const bus = EventBus.getInstance();
+        const update = () => this.update();
+        [Events.SELECTION_CHANGED, Events.SHAPE_UPDATED, Events.SHAPES_MOVED, Events.CANVAS_VIEW_CHANGED, Events.DIAGRAM_TYPE_CHANGED]
+            .forEach(event => bus.on(event, update));
     }
 
-    init() {
-        // Listen for selection changes
-        this.eventBus.on(Events.SELECTION_CHANGED, this.onSelectionChanged.bind(this));
+    update() {
+        this.group?.remove();
+        this.group = null;
+        const shape = this.selection.only;
+        if (!shape || !this.selection.shapes.has(shape)) return;
 
-        // Listen for shape updates to reposition handles
-        this.eventBus.on(Events.SHAPE_UPDATED, this.updateHandles.bind(this));
-    }
+        const { zoom } = this.canvas.view;
+        const b = shape.getBounds();
+        this.group = svgEl('g', { class: 'resize-handles', 'data-shape-id': shape.id });
+        this.group.appendChild(svgEl('rect', { class: 'resize-frame', x: b.x, y: b.y, width: b.width, height: b.height }));
 
-    /**
-     * Handle positions relative to shape bounds
-     */
-    getHandlePositions(bounds) {
-        const { x, y, width, height } = bounds;
-        return [
-            { id: 'nw', x: x, y: y, cursor: 'nwse-resize' },
-            { id: 'n', x: x + width / 2, y: y, cursor: 'ns-resize' },
-            { id: 'ne', x: x + width, y: y, cursor: 'nesw-resize' },
-            { id: 'e', x: x + width, y: y + height / 2, cursor: 'ew-resize' },
-            { id: 'se', x: x + width, y: y + height, cursor: 'nwse-resize' },
-            { id: 's', x: x + width / 2, y: y + height, cursor: 'ns-resize' },
-            { id: 'sw', x: x, y: y + height, cursor: 'nesw-resize' },
-            { id: 'w', x: x, y: y + height / 2, cursor: 'ew-resize' }
-        ];
-    }
+        const handles = [['nw', b.left, b.top], ['ne', b.right, b.top], ['se', b.right, b.bottom], ['sw', b.left, b.bottom]];
+        if (b.width * zoom > 44) handles.push(['n', b.centerX, b.top], ['s', b.centerX, b.bottom]);
+        if (b.height * zoom > 44) handles.push(['w', b.left, b.centerY], ['e', b.right, b.centerY]);
+        if (typeof shape.lifelineLength === 'number') handles.push(['lifeline', b.centerX, b.bottom + shape.lifelineLength]);
 
-    onSelectionChanged({ shapes }) {
-        this.clearHandles();
-
-        if (shapes.length === 1) {
-            this.renderHandles(shapes[0]);
+        const size = 8 / zoom;
+        const reach = 18 / zoom;
+        for (const [id, x, y] of handles) {
+            const handle = svgEl('g', { class: 'resize-handle', 'data-handle': id, style: `cursor: ${CURSORS[id]}-resize` });
+            handle.append(
+                svgEl('rect', { class: 'resize-handle__hit', x: x - reach / 2, y: y - reach / 2, width: reach, height: reach }),
+                svgEl('rect', { class: 'resize-handle__box', x: x - size / 2, y: y - size / 2, width: size, height: size, rx: 1.5 / zoom })
+            );
+            this.group.appendChild(handle);
         }
-    }
-
-    /**
-     * Render resize handles for a shape
-     */
-    renderHandles(shape) {
-        const interactionLayer = this.canvas.getInteractionLayer();
-
-        // Create handle group
-        this.handleGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.handleGroup.setAttribute('class', 'resize-handles');
-        this.handleGroup.setAttribute('data-shape-id', shape.id);
-
-        const bounds = shape.getBounds();
-        const positions = this.getHandlePositions(bounds);
-
-        positions.forEach(pos => {
-            const handle = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-            handle.setAttribute('class', `resize-handle resize-handle--${pos.id}`);
-            handle.setAttribute('x', pos.x - this.handleSize / 2);
-            handle.setAttribute('y', pos.y - this.handleSize / 2);
-            handle.setAttribute('width', this.handleSize);
-            handle.setAttribute('height', this.handleSize);
-            handle.setAttribute('fill', '#ffffff');
-            handle.setAttribute('stroke', '#0066FF');
-            handle.setAttribute('stroke-width', '1.5');
-            handle.setAttribute('data-handle', pos.id);
-            handle.style.cursor = pos.cursor;
-
-            this.handleGroup.appendChild(handle);
-            this.handles.push({ element: handle, id: pos.id, cursor: pos.cursor });
-        });
-
-        interactionLayer.appendChild(this.handleGroup);
-    }
-
-    /**
-     * Update handle positions
-     */
-    updateHandles() {
-        const shapes = this.selectionManager.getSelectedShapes();
-        if (shapes.length !== 1 || !this.handleGroup) return;
-
-        const shape = shapes[0];
-        const bounds = shape.getBounds();
-        const positions = this.getHandlePositions(bounds);
-
-        positions.forEach(pos => {
-            const handle = this.handleGroup.querySelector(`[data-handle="${pos.id}"]`);
-            if (handle) {
-                handle.setAttribute('x', pos.x - this.handleSize / 2);
-                handle.setAttribute('y', pos.y - this.handleSize / 2);
-            }
-        });
-    }
-
-    /**
-     * Clear all handles
-     */
-    clearHandles() {
-        if (this.handleGroup && this.handleGroup.parentNode) {
-            this.handleGroup.parentNode.removeChild(this.handleGroup);
-        }
-        this.handleGroup = null;
-        this.handles = [];
-    }
-
-    /**
-     * Check if a point is on a resize handle
-     * @returns {Object|null} Handle info or null
-     */
-    getHandleAtPoint(point) {
-        if (!this.handleGroup) return null;
-
-        for (const handle of this.handles) {
-            const rect = handle.element.getBBox();
-            if (point.x >= rect.x && point.x <= rect.x + rect.width &&
-                point.y >= rect.y && point.y <= rect.y + rect.height) {
-                return handle;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Calculate new bounds based on handle drag
-     */
-    calculateNewBounds(originalBounds, handleId, dx, dy) {
-        let { x, y, width, height } = originalBounds;
-
-        switch (handleId) {
-            case 'nw':
-                x += dx;
-                y += dy;
-                width -= dx;
-                height -= dy;
-                break;
-            case 'n':
-                y += dy;
-                height -= dy;
-                break;
-            case 'ne':
-                y += dy;
-                width += dx;
-                height -= dy;
-                break;
-            case 'e':
-                width += dx;
-                break;
-            case 'se':
-                width += dx;
-                height += dy;
-                break;
-            case 's':
-                height += dy;
-                break;
-            case 'sw':
-                x += dx;
-                width -= dx;
-                height += dy;
-                break;
-            case 'w':
-                x += dx;
-                width -= dx;
-                break;
-        }
-
-        // Enforce minimum size
-        const minWidth = 40;
-        const minHeight = 30;
-
-        if (width < minWidth) {
-            if (handleId.includes('w')) x -= (minWidth - width);
-            width = minWidth;
-        }
-        if (height < minHeight) {
-            if (handleId.includes('n')) y -= (minHeight - height);
-            height = minHeight;
-        }
-
-        return { x, y, width, height };
+        this.canvas.interactionLayer.appendChild(this.group);
     }
 }

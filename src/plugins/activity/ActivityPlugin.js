@@ -1,674 +1,123 @@
 /**
  * Activity Diagram Plugin
- * Complete UML Activity Diagram elements
  */
 
-import { DiagramPlugin, ToolDefinition, ShapeDefinition, ConnectorDefinition } from '../../core/PluginRegistry.js';
+import { DiagramPlugin } from '../../core/PluginRegistry.js';
 import { Shape } from '../../shapes/Shape.js';
-import { ShapeFactory } from '../../shapes/ShapeFactory.js';
+import { InitialState, FinalState, ChoiceState, ForkJoinBar, checkFlow } from '../state/StatePlugin.js';
 
-/**
- * Activity Initial Node
- */
-export class ActivityInitial extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'actInitial', width: 30, height: 30 });
-    }
+export class ActivityInitial extends InitialState { static type = 'actInitial'; }
+export class ActivityFinal extends FinalState { static type = 'actFinal'; }
 
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-actInitial');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        circle.setAttribute('cx', 15);
-        circle.setAttribute('cy', 15);
-        circle.setAttribute('r', 12);
-        circle.setAttribute('fill', '#333');
-        this.element.appendChild(circle);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-        const circle = this.element.querySelector('circle');
-        if (circle) {
-            circle.setAttribute('cx', this.width / 2);
-            circle.setAttribute('cy', this.height / 2);
-            circle.setAttribute('r', Math.min(this.width, this.height) / 2 - 3); // Padding
-        }
-    }
+export class DecisionNode extends ChoiceState {
+    static type = 'decision';
+    static label = 'Decision/Merge';
+    static shortcut = 'D';
 }
 
-/**
- * Activity Final Node
- */
-export class ActivityFinal extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'actFinal', width: 30, height: 30 });
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-actFinal');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const outer = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        outer.setAttribute('cx', 15);
-        outer.setAttribute('cy', 15);
-        outer.setAttribute('r', 13);
-        outer.setAttribute('fill', 'white');
-        outer.setAttribute('stroke', '#333');
-        outer.setAttribute('stroke-width', '2');
-        this.element.appendChild(outer);
-
-        const inner = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        inner.setAttribute('cx', 15);
-        inner.setAttribute('cy', 15);
-        inner.setAttribute('r', 8);
-        inner.setAttribute('fill', '#333');
-        this.element.appendChild(inner);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const r = Math.min(this.width, this.height) / 2;
-
-        const outer = this.element.querySelector('circle:first-child');
-        if (outer) {
-            outer.setAttribute('cx', this.width / 2);
-            outer.setAttribute('cy', this.height / 2);
-            outer.setAttribute('r', r - 2);
-        }
-
-        const inner = this.element.querySelector('circle:last-child');
-        if (inner) {
-            inner.setAttribute('cx', this.width / 2);
-            inner.setAttribute('cy', this.height / 2);
-            inner.setAttribute('r', (r - 2) * 0.6);
-        }
-    }
+export class ActivityForkJoin extends ForkJoinBar {
+    static type = 'actForkJoin';
+    static width = 100;
+    static height = 8;
 }
 
-/**
- * Action Node (rounded rectangle)
- */
 export class ActionNode extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'action', width: 140, height: 50 });
-        this.properties.name = options.name || 'Action';
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-action');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        rect.setAttribute('width', this.width);
-        rect.setAttribute('height', this.height);
-        rect.setAttribute('rx', '12');
-        rect.setAttribute('fill', this.style.fill);
-        rect.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(rect);
-
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('x', this.width / 2);
-        text.setAttribute('y', this.height / 2);
-        text.setAttribute('text-anchor', 'middle');
-        text.setAttribute('dominant-baseline', 'middle');
-        text.setAttribute('class', 'shape__text');
-        text.textContent = this.properties.name;
-        this.element.appendChild(text);
-
-        this.renderConnectionPoints(this.element);
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = this.element.querySelector('rect');
-        if (rect) {
-            rect.setAttribute('width', this.width);
-            rect.setAttribute('height', this.height);
-            rect.setAttribute('fill', this.style.fill);
-            rect.setAttribute('stroke', this.style.stroke);
-        }
-
-        const text = this.element.querySelector('.shape__text');
-        if (text) {
-            text.setAttribute('x', this.width / 2);
-            text.setAttribute('y', this.height / 2);
-            text.textContent = this.properties.name;
-        }
-
-        // Update connection points
-        const cpTop = this.element.querySelector('.connection-point--top');
-        if (cpTop) cpTop.setAttribute('cx', this.width / 2);
-
-        const cpRight = this.element.querySelector('.connection-point--right');
-        if (cpRight) {
-            cpRight.setAttribute('cx', this.width);
-            cpRight.setAttribute('cy', this.height / 2);
-        }
-
-        const cpBottom = this.element.querySelector('.connection-point--bottom');
-        if (cpBottom) {
-            cpBottom.setAttribute('cx', this.width / 2);
-            cpBottom.setAttribute('cy', this.height);
-        }
-
-        const cpLeft = this.element.querySelector('.connection-point--left');
-        if (cpLeft) cpLeft.setAttribute('cy', this.height / 2);
+    static type = 'action';
+    static label = 'Action';
+    static shortcut = 'A';
+    static width = 140;
+    static height = 50;
+    static minWidth = 60;
+    static minHeight = 30;
+    static properties = { name: 'Action' };
+    measureContent() { return { width: 0, height: this.titleHeight(this.baseWidth - 20, 500) + 12 }; }
+    draw(pen, w, h) {
+        pen.rect(0, 0, w, h, { rx: 14, body: true });
+        this.drawTitle(pen, w, h / 2, { weight: 500, maxWidth: w - 20 });
     }
 }
 
-/**
- * Decision/Merge Node (diamond)
- */
-export class DecisionNode extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'decision', width: 40, height: 40 });
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-decision');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const diamond = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-        const w = this.width;
-        const h = this.height;
-        diamond.setAttribute('points', `${w / 2},0 ${w},${h / 2} ${w / 2},${h} 0,${h / 2}`);
-        diamond.setAttribute('fill', this.style.fill);
-        diamond.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(diamond);
-
-        this.renderConnectionPoints(this.element);
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const diamond = this.element.querySelector('polygon');
-        if (diamond) {
-            const w = this.width;
-            const h = this.height;
-            diamond.setAttribute('points', `${w / 2},0 ${w},${h / 2} ${w / 2},${h} 0,${h / 2}`);
-            diamond.setAttribute('fill', this.style.fill);
-            diamond.setAttribute('stroke', this.style.stroke);
-        }
-
-        // Update connection points
-        const cpTop = this.element.querySelector('.connection-point--top');
-        if (cpTop) cpTop.setAttribute('cx', this.width / 2);
-
-        const cpRight = this.element.querySelector('.connection-point--right');
-        if (cpRight) {
-            cpRight.setAttribute('cx', this.width);
-            cpRight.setAttribute('cy', this.height / 2);
-        }
-
-        const cpBottom = this.element.querySelector('.connection-point--bottom');
-        if (cpBottom) {
-            cpBottom.setAttribute('cx', this.width / 2);
-            cpBottom.setAttribute('cy', this.height);
-        }
-
-        const cpLeft = this.element.querySelector('.connection-point--left');
-        if (cpLeft) cpLeft.setAttribute('cy', this.height / 2);
-    }
-}
-
-/**
- * Fork/Join Node (horizontal bar)
- */
-export class ActivityForkJoin extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'actForkJoin', width: 100, height: 8 });
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-actForkJoin');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        rect.setAttribute('width', this.width);
-        rect.setAttribute('height', this.height);
-        rect.setAttribute('rx', '3');
-        rect.setAttribute('fill', '#333');
-        this.element.appendChild(rect);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = this.element.querySelector('rect');
-        if (rect) {
-            rect.setAttribute('width', this.width);
-            rect.setAttribute('height', this.height);
-        }
-    }
-}
-
-/**
- * Swimlane/Partition
- */
-export class Swimlane extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'swimlane', width: 180, height: 400 });
-        this.properties.name = options.name || 'Swimlane';
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-swimlane');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        rect.setAttribute('width', this.width);
-        rect.setAttribute('height', this.height);
-        rect.setAttribute('fill', 'none');
-        rect.setAttribute('stroke', this.style.stroke);
-        rect.setAttribute('stroke-width', '2');
-        this.element.appendChild(rect);
-
-        // Header
-        const header = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        header.setAttribute('width', this.width);
-        header.setAttribute('height', 30);
-        header.setAttribute('fill', '#f5f5f5');
-        header.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(header);
-
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('x', this.width / 2);
-        text.setAttribute('y', 20);
-        text.setAttribute('text-anchor', 'middle');
-        text.setAttribute('font-weight', 'bold');
-        text.textContent = this.properties.name;
-        this.element.appendChild(text);
-
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        // Main rect (first child)
-        const rect = this.element.querySelector('rect:first-child');
-        if (rect) {
-            rect.setAttribute('width', this.width);
-            rect.setAttribute('height', this.height);
-            rect.setAttribute('stroke', this.style.stroke);
-        }
-
-        // Header rect (second child)
-        const header = this.element.querySelector('rect:nth-child(2)');
-        if (header) {
-            header.setAttribute('width', this.width);
-            header.setAttribute('stroke', this.style.stroke);
-        }
-
-        // Text
-        const text = this.element.querySelector('text');
-        if (text) {
-            text.setAttribute('x', this.width / 2);
-            text.textContent = this.properties.name;
-        }
-    }
-}
-
-/**
- * Object Node
- */
 export class ObjectNode extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'objectNode', width: 100, height: 50 });
-        this.properties.name = options.name || 'Object';
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-objectNode');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        rect.setAttribute('width', this.width);
-        rect.setAttribute('height', this.height);
-        rect.setAttribute('fill', this.style.fill);
-        rect.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(rect);
-
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('x', this.width / 2);
-        text.setAttribute('y', this.height / 2);
-        text.setAttribute('text-anchor', 'middle');
-        text.setAttribute('dominant-baseline', 'middle');
-        text.setAttribute('class', 'shape__text');
-        text.textContent = this.properties.name;
-        this.element.appendChild(text);
-
-        this.renderConnectionPoints(this.element);
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const rect = this.element.querySelector('rect');
-        if (rect) {
-            rect.setAttribute('width', this.width);
-            rect.setAttribute('height', this.height);
-            rect.setAttribute('fill', this.style.fill);
-            rect.setAttribute('stroke', this.style.stroke);
-        }
-
-        const text = this.element.querySelector('.shape__text');
-        if (text) {
-            text.setAttribute('x', this.width / 2);
-            text.setAttribute('y', this.height / 2);
-            text.textContent = this.properties.name;
-        }
-
-        // Update connection points
-        const cpTop = this.element.querySelector('.connection-point--top');
-        if (cpTop) cpTop.setAttribute('cx', this.width / 2);
-
-        const cpRight = this.element.querySelector('.connection-point--right');
-        if (cpRight) {
-            cpRight.setAttribute('cx', this.width);
-            cpRight.setAttribute('cy', this.height / 2);
-        }
-
-        const cpBottom = this.element.querySelector('.connection-point--bottom');
-        if (cpBottom) {
-            cpBottom.setAttribute('cx', this.width / 2);
-            cpBottom.setAttribute('cy', this.height);
-        }
-
-        const cpLeft = this.element.querySelector('.connection-point--left');
-        if (cpLeft) cpLeft.setAttribute('cy', this.height / 2);
+    static type = 'objectNode';
+    static label = 'Object';
+    static shortcut = 'O';
+    static width = 100;
+    static height = 50;
+    static minWidth = 50;
+    static minHeight = 30;
+    static properties = { name: 'Object' };
+    measureContent() { return { width: 0, height: this.titleHeight(this.baseWidth - 16, 500) + 12 }; }
+    draw(pen, w, h) {
+        pen.rect(0, 0, w, h, { body: true });
+        this.drawTitle(pen, w, h / 2, { weight: 500 });
     }
 }
 
-/**
- * Send Signal
- */
-export class SendSignal extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'sendSignal', width: 100, height: 40 });
-        this.properties.name = options.name || 'Signal';
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-sendSignal');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        // Pentagon pointing right
-        const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-        const w = this.width;
-        const h = this.height;
-        polygon.setAttribute('points', `0,0 ${w - 20},0 ${w},${h / 2} ${w - 20},${h} 0,${h}`);
-        polygon.setAttribute('fill', this.style.fill);
-        polygon.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(polygon);
-
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('x', (this.width - 20) / 2);
-        text.setAttribute('y', this.height / 2);
-        text.setAttribute('text-anchor', 'middle');
-        text.setAttribute('dominant-baseline', 'middle');
-        text.setAttribute('class', 'shape__text');
-        text.textContent = this.properties.name;
-        this.element.appendChild(text);
-
-        this.renderConnectionPoints(this.element);
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const polygon = this.element.querySelector('polygon');
-        if (polygon) {
-            const w = this.width;
-            const h = this.height;
-            polygon.setAttribute('points', `0,0 ${w - 20},0 ${w},${h / 2} ${w - 20},${h} 0,${h}`);
-            polygon.setAttribute('fill', this.style.fill);
-            polygon.setAttribute('stroke', this.style.stroke);
-        }
-
-        const text = this.element.querySelector('.shape__text');
-        if (text) {
-            text.setAttribute('x', (this.width - 20) / 2);
-            text.setAttribute('y', this.height / 2);
-            text.textContent = this.properties.name;
-        }
-
-        // Update connection points
-        const cpTop = this.element.querySelector('.connection-point--top');
-        if (cpTop) cpTop.setAttribute('cx', this.width / 2);
-
-        const cpRight = this.element.querySelector('.connection-point--right');
-        if (cpRight) {
-            cpRight.setAttribute('cx', this.width);
-            cpRight.setAttribute('cy', this.height / 2);
-        }
-
-        const cpBottom = this.element.querySelector('.connection-point--bottom');
-        if (cpBottom) {
-            cpBottom.setAttribute('cx', this.width / 2);
-            cpBottom.setAttribute('cy', this.height);
-        }
-
-        const cpLeft = this.element.querySelector('.connection-point--left');
-        if (cpLeft) cpLeft.setAttribute('cy', this.height / 2);
+export class SendSignal extends ObjectNode {
+    static type = 'sendSignal';
+    static label = 'Send Signal';
+    static shortcut = 'G';
+    static width = 120;
+    static height = 40;
+    static properties = { name: 'Signal' };
+    draw(pen, w, h) {
+        const tip = Math.min(18, h / 2);
+        pen.poly([[0, 0], [w - tip, 0], [w, h / 2], [w - tip, h], [0, h]], { body: true });
+        this.drawTitle(pen, w, h / 2, { weight: 500, cx: (w - tip / 2) / 2, maxWidth: w - tip - 12 });
     }
 }
 
-/**
- * Accept Event
- */
-export class AcceptEvent extends Shape {
-    constructor(options = {}) {
-        super({ ...options, type: 'acceptEvent', width: 100, height: 40 });
-        this.properties.name = options.name || 'Event';
-    }
-
-    render(container) {
-        this.element = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        this.element.setAttribute('class', 'shape shape-acceptEvent');
-        this.element.setAttribute('data-id', this.id);
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        // Pentagon with concave left
-        const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-        const w = this.width;
-        const h = this.height;
-        polygon.setAttribute('points', `20,0 ${w},0 ${w},${h} 20,${h} 0,${h / 2}`);
-        polygon.setAttribute('fill', this.style.fill);
-        polygon.setAttribute('stroke', this.style.stroke);
-        this.element.appendChild(polygon);
-
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('x', 20 + (this.width - 20) / 2);
-        text.setAttribute('y', this.height / 2);
-        text.setAttribute('text-anchor', 'middle');
-        text.setAttribute('dominant-baseline', 'middle');
-        text.setAttribute('class', 'shape__text');
-        text.textContent = this.properties.name;
-        this.element.appendChild(text);
-
-        this.renderConnectionPoints(this.element);
-        container.appendChild(this.element);
-        return this.element;
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-        this.element.setAttribute('transform', `translate(${this.x}, ${this.y})`);
-
-        const polygon = this.element.querySelector('polygon');
-        if (polygon) {
-            const w = this.width;
-            const h = this.height;
-            polygon.setAttribute('points', `20,0 ${w},0 ${w},${h} 20,${h} 0,${h / 2}`);
-            polygon.setAttribute('fill', this.style.fill);
-            polygon.setAttribute('stroke', this.style.stroke);
-        }
-
-        const text = this.element.querySelector('.shape__text');
-        if (text) {
-            text.setAttribute('x', 20 + (this.width - 20) / 2);
-            text.setAttribute('y', this.height / 2);
-            text.textContent = this.properties.name;
-        }
-
-        // Update connection points
-        const cpTop = this.element.querySelector('.connection-point--top');
-        if (cpTop) cpTop.setAttribute('cx', this.width / 2);
-
-        const cpRight = this.element.querySelector('.connection-point--right');
-        if (cpRight) {
-            cpRight.setAttribute('cx', this.width);
-            cpRight.setAttribute('cy', this.height / 2);
-        }
-
-        const cpBottom = this.element.querySelector('.connection-point--bottom');
-        if (cpBottom) {
-            cpBottom.setAttribute('cx', this.width / 2);
-            cpBottom.setAttribute('cy', this.height);
-        }
-
-        const cpLeft = this.element.querySelector('.connection-point--left');
-        if (cpLeft) cpLeft.setAttribute('cy', this.height / 2);
+export class AcceptEvent extends ObjectNode {
+    static type = 'acceptEvent';
+    static label = 'Accept Event';
+    static shortcut = 'E';
+    static width = 120;
+    static height = 40;
+    static properties = { name: 'Event' };
+    draw(pen, w, h) {
+        const tip = Math.min(18, h / 2);
+        pen.poly([[0, 0], [w, 0], [w, h], [0, h], [tip, h / 2]], { body: true });
+        this.drawTitle(pen, w, h / 2, { weight: 500, cx: (w + tip) / 2, maxWidth: w - tip - 12 });
     }
 }
 
-/**
- * Activity Diagram Plugin
- */
+export class Swimlane extends Shape {
+    static type = 'swimlane';
+    static label = 'Swimlane';
+    static shortcut = 'W';
+    static width = 200;
+    static height = 400;
+    static minWidth = 80;
+    static minHeight = 100;
+    static container = true;
+    static properties = { name: 'Swimlane' };
+    draw(pen, w, h) {
+        const top = pen.icon ? h * 0.18 : 30;
+        pen.rect(0, 0, w, h, { body: true });
+        pen.rect(0, 0, w, top, { fill: 'tint' });
+        this.drawTitle(pen, w, 15, { weight: 700 });
+    }
+    getTextTarget() { return { key: 'name', box: { x: 0, y: 0, width: this.width, height: 30 } }; }
+}
+
 export class ActivityPlugin extends DiagramPlugin {
     get id() { return 'activity'; }
     get name() { return 'Activity Diagram'; }
-    get icon() { return 'activity-icon'; }
-    get color() { return '#EF4444'; }
 
-    getShapeTools() {
+    get shapes() {
+        return [ActivityInitial, ActionNode, DecisionNode, ActivityForkJoin, ObjectNode, SendSignal, AcceptEvent, Swimlane, ActivityFinal];
+    }
+
+    get connectors() {
         return [
-            new ToolDefinition({ id: 'actInitial', name: 'Initial', icon: `<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="8"/></svg>`, type: 'shape' }),
-            new ToolDefinition({ id: 'actFinal', name: 'Final', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5" fill="currentColor"/></svg>`, type: 'shape' }),
-            new ToolDefinition({ id: 'action', name: 'Action', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="18" height="12" rx="6"/></svg>`, type: 'shape' }),
-            new ToolDefinition({ id: 'decision', name: 'Decision/Merge', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12,2 22,12 12,22 2,12"/></svg>`, type: 'shape' }),
-            new ToolDefinition({ id: 'actForkJoin', name: 'Fork/Join', icon: `<svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="10" width="18" height="4" rx="1"/></svg>`, type: 'shape' }),
-            new ToolDefinition({ id: 'swimlane', name: 'Swimlane', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="2" width="18" height="20"/><line x1="3" y1="7" x2="21" y2="7"/></svg>`, type: 'shape' }),
-            new ToolDefinition({ id: 'objectNode', name: 'Object', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="6" width="16" height="12"/></svg>`, type: 'shape' }),
-            new ToolDefinition({ id: 'sendSignal', name: 'Send Signal', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="3,6 17,6 21,12 17,18 3,18"/></svg>`, type: 'shape' }),
-            new ToolDefinition({ id: 'acceptEvent', name: 'Accept Event', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="7,6 21,6 21,18 7,18 3,12"/></svg>`, type: 'shape' })
+            { type: 'controlFlow', label: 'Control Flow', shortcut: 'C', targetArrow: 'open' },
+            { type: 'objectFlow', label: 'Object Flow', shortcut: 'B', lineStyle: 'dashed', targetArrow: 'open' }
         ];
     }
 
-    getConnectorTools() {
-        return [
-            new ToolDefinition({ id: 'controlFlow', name: 'Control Flow', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="18" y2="12"/><polygon points="21,12 15,8 15,16" fill="currentColor"/></svg>`, type: 'connector' }),
-            new ToolDefinition({ id: 'objectFlow', name: 'Object Flow', icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="18" y2="12" stroke-dasharray="4 2"/><polygon points="21,12 15,8 15,16" fill="currentColor"/></svg>`, type: 'connector' })
-        ];
+    checkRules(source, target) {
+        if ([source, target].some(s => s.type === 'swimlane')) return 'Connect the actions inside a swimlane, not the lane.';
+        if (source === target && source.type !== 'action') return 'Connect two different elements.';
+        return checkFlow(source, target, 'actInitial', 'actFinal');
     }
-
-    getShapeDefinitions() {
-        return {
-            'actInitial': new ShapeDefinition({ type: 'actInitial', name: 'Initial', defaultWidth: 30, defaultHeight: 30 }),
-            'actFinal': new ShapeDefinition({ type: 'actFinal', name: 'Final', defaultWidth: 30, defaultHeight: 30 }),
-            'action': new ShapeDefinition({ type: 'action', name: 'Action', defaultWidth: 140, defaultHeight: 50 }),
-            'decision': new ShapeDefinition({ type: 'decision', name: 'Decision', defaultWidth: 40, defaultHeight: 40 }),
-            'actForkJoin': new ShapeDefinition({ type: 'actForkJoin', name: 'Fork/Join', defaultWidth: 100, defaultHeight: 8 }),
-            'swimlane': new ShapeDefinition({ type: 'swimlane', name: 'Swimlane', defaultWidth: 180, defaultHeight: 400 }),
-            'objectNode': new ShapeDefinition({ type: 'objectNode', name: 'Object', defaultWidth: 100, defaultHeight: 50 }),
-            'sendSignal': new ShapeDefinition({ type: 'sendSignal', name: 'Send Signal', defaultWidth: 100, defaultHeight: 40 }),
-            'acceptEvent': new ShapeDefinition({ type: 'acceptEvent', name: 'Accept Event', defaultWidth: 100, defaultHeight: 40 })
-        };
-    }
-
-    getConnectorTypes() {
-        return [
-            new ConnectorDefinition({ type: 'controlFlow', name: 'Control Flow', lineStyle: 'solid', targetArrow: 'filled' }),
-            new ConnectorDefinition({ type: 'objectFlow', name: 'Object Flow', lineStyle: 'dashed', targetArrow: 'filled' })
-        ];
-    }
-
-    onActivate() { console.log('Activity Diagram plugin activated'); }
-    onDeactivate() { console.log('Activity Diagram plugin deactivated'); }
 }
-
-// Register shapes
-ShapeFactory.register('actInitial', ActivityInitial, { width: 30, height: 30 }, 'activity');
-ShapeFactory.register('actFinal', ActivityFinal, { width: 30, height: 30 }, 'activity');
-ShapeFactory.register('action', ActionNode, { width: 140, height: 50 }, 'activity');
-ShapeFactory.register('decision', DecisionNode, { width: 40, height: 40 }, 'activity');
-ShapeFactory.register('actForkJoin', ActivityForkJoin, { width: 100, height: 8 }, 'activity');
-ShapeFactory.register('swimlane', Swimlane, { width: 180, height: 400 }, 'activity');
-ShapeFactory.register('objectNode', ObjectNode, { width: 100, height: 50 }, 'activity');
-ShapeFactory.register('sendSignal', SendSignal, { width: 100, height: 40 }, 'activity');
-ShapeFactory.register('acceptEvent', AcceptEvent, { width: 100, height: 40 }, 'activity');

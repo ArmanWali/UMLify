@@ -1,67 +1,78 @@
 # UMLify
 
-A browser-based UML diagram editor written in plain JavaScript and SVG. No build step and no dependencies.
+A UML diagram editor that runs in the browser. It is written in plain JavaScript and SVG, with no build step and no runtime dependencies.
 
-Supported diagrams: Sequence, Class, Use Case, State, Activity, ERD, Component and Package. Each header tab holds its own diagram, with its own undo history and view.
+It covers eight diagram types: Sequence, Class, Use Case, State, Activity, Entity-Relationship, Component and Package. Each has its own tab, with its own undo history and view. Every tab has a finished example you can load to start from.
 
 ## Running it
 
-The app uses ES modules, so it has to be served over HTTP. Opening `index.html` directly as a `file://` URL does not work.
+You need [Node.js](https://nodejs.org) 18 or later.
 
 ```bash
-npx serve .
-# or
-python3 -m http.server 8000
+npm start
 ```
 
-Then open the printed address.
+Then open the address it prints (normally http://localhost:8000). Any static web server works too, for example `python3 -m http.server`. Opening `index.html` straight from disk does not work, because browsers block ES modules on `file://` pages.
 
-## Working with diagrams
+## Using it
 
-- **Add shapes:** drag a shape from the left toolbar onto the canvas, or select it and click the canvas. Shapes snap to a 20px grid.
-- **Connect shapes:** pick a connector, click the source and then the target. You can also press on the source and release on the target. Clicking the same shape twice makes a self-connection. The sequence diagram's *Self Call* needs only one click.
-- **Edit text:** double-click a shape or connector, or select it and press Enter. Class attributes and methods, ERD entity attributes (`PK name: TYPE`), state actions and fragment operators are edited in the Properties panel.
-- **Connectors:** the Properties panel sets the label, end labels (multiplicities), line style, straight or orthogonal routing, arrowheads, colour and direction. Drag the green dots on a selected connector to add bend points, and double-click a bend point to remove it.
-- **Select several:** drag a box on empty canvas, or Shift/Ctrl-click. With several shapes selected, the Properties panel can align and distribute them.
-- **Right-click** opens a menu with cut, copy, paste, duplicate, z-order and delete.
+- **Add shapes:** drag a shape from the toolbox onto the canvas, or pick it and click the canvas. On a phone or tablet, tap the shape and then tap the canvas.
+- **Connect:** pick a connector, then click the first element and then the second. You can also drag from one to the other. If a connection breaks a UML rule, a message explains why, for example an «include» between an actor and a use case.
+- **Edit text:** double-click a name, a member list or a connector label, or select the element and press Enter. Everything else is in the Properties panel on the right: class members, entity columns (`PK id: INT`), state actions, multiplicities, line style and line ends, right-angled routing and colours.
+- **Arrange:** drag to move. Shapes snap to the grid and to the edges and centres of nearby shapes. Moving a package, system boundary, swimlane or lifeline also moves what is inside or on it. Selecting several shapes gives align and space-evenly buttons. *Arrange automatically* lays out the whole diagram, with parents above their children.
+- **Connectors:** drag a green dot to bend a connector, and double-click a bend to remove it. Drag an end onto another element to reconnect it. Several connectors between the same two elements are drawn side by side. Sequence messages can be dragged up and down their lifelines.
+- **View:** scroll or two-finger drag to pan, and Ctrl+scroll or pinch to zoom. You can also hold Space and drag, or use the Pan tool.
 
-## Saving
+Press `?` in the app for all keyboard shortcuts.
 
-- Work is autosaved in the browser and restored the next time the app opens.
-- **Save** downloads every tab in one `.uml.json` file. **Open** loads it back. Files from the first version (one diagram per file) open as well.
-- **Export** writes the current tab as PNG or SVG, cropped to the diagram.
-- **New** clears the current tab. It can be undone.
+## Saving and exporting
 
-## Keyboard shortcuts
+- Work is saved in the browser as you go and comes back when you reopen the page.
+- **Save** downloads every tab in one `.uml.json` file, and **Open** loads it back. Files from earlier versions of UMLify still open.
+- **Export** writes the current tab as PNG, SVG or PDF, cropped to the diagram. Exports are always light, even in dark mode.
 
-| Keys | Action |
+## Tests
+
+```bash
+npm install
+npm test
+```
+
+The tests drive Google Chrome with real mouse, keyboard and touch input. They cover every shape and connector type, editing, undo, files, export, touch gestures and drawing speed on a 300-shape diagram. If Chrome is installed somewhere unusual, set `CHROME_PATH`. Add a word after `npm test --` to run only the tests whose names contain it.
+
+## How the code is organised
+
+```
+index.html, styles/         page layout and styles (base, layout, canvas)
+server.mjs                  small local web server used by npm start and the tests
+src/main.js                 app setup: one diagram per tab, autosave, save/open, export
+src/core/                   EventBus, CommandManager, PluginRegistry
+src/model/                  Diagram, file migration (migrate.js), automatic layout (layout.js)
+src/shapes/                 Shape, Connection, ShapeFactory, shared shapes, drawing helpers (draw.js)
+src/canvas/                 SVGCanvas (view and pointer input), InteractionController (gestures),
+                            selection, resize handles, inline text editor, alignment guides
+src/commands/Commands.js    every change to a diagram, each undoable
+src/ui/                     toolbox, tabs, properties panel, context menu, messages
+src/plugins/<type>/         one plugin per diagram type: its shapes, connectors and rules
+src/examples.js, export.js  example diagrams; PNG/SVG/PDF export
+tests/e2e.mjs               browser tests
+```
+
+### Design patterns
+
+| Pattern | Where |
 |---|---|
-| V / H | Select tool / Pan tool |
-| Space + drag, middle-drag, Alt + drag | Pan |
-| Mouse wheel | Zoom at the pointer |
-| Ctrl/⌘ Z, Ctrl/⌘ Shift Z, Ctrl/⌘ Y | Undo / Redo |
-| Ctrl/⌘ C, X, V, D | Copy, cut, paste, duplicate |
-| Ctrl/⌘ A | Select all |
-| Delete / Backspace | Delete selection |
-| Arrow keys (Shift = 20px) | Nudge selection |
-| Enter or F2 | Edit text of the selection |
-| Ctrl/⌘ S, O, E | Save, open, export |
-| Esc | Cancel the current action and clear the selection |
+| Singleton | `EventBus`, `CommandManager`, `PluginRegistry` (`getInstance()`) |
+| Factory | `ShapeFactory` creates shapes from type names, scoped per diagram type |
+| Observer | `EventBus`: components react to events and never call each other directly |
+| Command | `commands/Commands.js` and `CompositeCommand`; undo and redo cover every change |
+| Strategy | each diagram type is a `DiagramPlugin`, and `PluginRegistry.activate()` switches between them |
+| Template Method | `Shape` handles position, size, connection points and saving; each shape only implements `draw()` |
 
-Diagram tools also have single-letter shortcuts, shown in their tooltips (for example C for Class, L for Lifeline, M for Sync Message).
+### Adding a diagram type
 
-## Code layout
+1. Create `src/plugins/<type>/<Type>Plugin.js` with a class that extends `DiagramPlugin`. Give it an `id`, a `name`, a list of `shapes` (classes that extend `Shape`), its `connectors`, and optionally `checkRules()` for connection rules.
+2. Add it to the list in `registerPlugins()` in `src/main.js`.
+3. Optionally, add an example in `src/examples.js`.
 
-```
-src/
-  main.js            app setup: per-tab diagrams, save/open, autosave, export
-  core/              EventBus (Observer), CommandManager (Command), PluginRegistry (Strategy); all Singletons
-  model/Diagram.js   shapes and connections of one diagram, JSON (de)serialization
-  shapes/            Shape and Connection base classes, ShapeFactory (Factory, namespaced per diagram type)
-  canvas/            SVGCanvas (pan/zoom), InteractionController, SelectionManager, resize handles, text editor
-  commands/          every change to a diagram is a Command, so undo/redo covers it
-  ui/                Toolbar, PropertiesPanel, DiagramSelector, ContextMenu, Toast
-  plugins/<type>/    one DiagramPlugin per diagram type
-```
-
-To add a diagram type, create `src/plugins/<type>/` with a `DiagramPlugin` subclass. Register its shapes with `ShapeFactory.register(type, Class, defaults, '<type>')`, add it in `main.js#registerPlugins()`, and add a tab button in `index.html`.
+The tab, toolbox icons, property fields and saving all follow from the plugin. Toolbox icons are drawn by the shapes' own `draw()` method, so they always match the canvas.

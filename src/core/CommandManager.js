@@ -69,8 +69,6 @@ export class CommandManager {
             if (this.undoStack.length > this.maxHistory) {
                 this.undoStack.shift();
             }
-
-            this.eventBus.emit(Events.COMMAND_EXECUTED, command);
             this.eventBus.emit(Events.HISTORY_CHANGED, this.getState());
             this.eventBus.emit(Events.DIAGRAM_MODIFIED, {});
 
@@ -111,8 +109,6 @@ export class CommandManager {
         try {
             command.undo();
             this.redoStack.push(command);
-
-            this.eventBus.emit(Events.COMMAND_UNDONE, command);
             this.eventBus.emit(Events.HISTORY_CHANGED, this.getState());
             this.eventBus.emit(Events.DIAGRAM_MODIFIED, {});
 
@@ -137,8 +133,6 @@ export class CommandManager {
         try {
             command.execute();
             this.undoStack.push(command);
-
-            this.eventBus.emit(Events.COMMAND_REDONE, command);
             this.eventBus.emit(Events.HISTORY_CHANGED, this.getState());
             this.eventBus.emit(Events.DIAGRAM_MODIFIED, {});
 

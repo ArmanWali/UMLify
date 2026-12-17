@@ -1,361 +1,193 @@
 /**
- * Specific Command implementations for diagram operations
+ * Command implementations. Every change to a diagram is one of these, so
+ * undo/redo always covers it.
  */
 
 import { Command } from '../core/CommandManager.js';
 import { EventBus, Events } from '../core/EventBus.js';
 
-/**
- * Command to add a shape to the diagram
- */
 export class AddShapeCommand extends Command {
-    /**
-     * @param {Diagram} diagram
-     * @param {Shape} shape
-     * @param {number|null} [index] - z-order position (null = on top)
-     */
+    /** @param {number|null} index - z-order position; null = on top */
     constructor(diagram, shape, index = null) {
-        super(`Add ${shape.type}`);
-        this.diagram = diagram;
-        this.shape = shape;
-        this.index = index;
+        super(`Add ${shape.constructor.label.toLowerCase()}`);
+        Object.assign(this, { diagram, shape, index });
     }
-
-    execute() {
-        this.diagram.addShape(this.shape, this.index);
-    }
-
-    undo() {
-        this.diagram.removeShape(this.shape.id);
-    }
+    execute() { this.diagram.addShape(this.shape, this.index); }
+    undo() { this.diagram.removeShape(this.shape.id); }
 }
 
-/**
- * Command to remove a shape from the diagram
- */
+/** Removes a shape and the connections attached to it */
 export class RemoveShapeCommand extends Command {
     constructor(diagram, shape) {
-        super(`Delete ${shape.type}`);
-        this.diagram = diagram;
-        this.shape = shape;
-        this.relatedConnections = [];
-        this.index = null;
+        super(`Delete ${shape.constructor.label.toLowerCase()}`);
+        Object.assign(this, { diagram, shape, index: null, connections: [] });
     }
-
     execute() {
-        // Remember z-order and the connections that will be removed
         this.index = this.diagram.indexOfShape(this.shape.id);
-        this.relatedConnections = this.diagram.getConnectionsForShape(this.shape.id);
-
-        // Remove connections first
-        this.relatedConnections.forEach(conn => {
-            this.diagram.removeConnection(conn.id);
-        });
-
-        // Remove shape
+        this.connections = this.diagram.getConnectionsOf([this.shape]);
+        this.connections.forEach(c => this.diagram.removeConnection(c.id));
         this.diagram.removeShape(this.shape.id);
     }
-
     undo() {
-        // Restore shape at its previous z-order position
         this.diagram.addShape(this.shape, this.index);
-
-        // Restore connections
-        this.relatedConnections.forEach(conn => {
-            this.diagram.addConnection(conn);
-        });
+        this.connections.forEach(c => this.diagram.addConnection(c));
     }
 }
 
-/**
- * Command to move one or more shapes
- */
+/** Moves shapes together; bend points of connections between them move too */
 export class MoveShapesCommand extends Command {
-    constructor(shapes, dx, dy) {
-        super(shapes.length > 1 ? `Move ${shapes.length} shapes` : `Move ${shapes[0].type}`);
-        this.shapes = shapes;
-        this.dx = dx;
-        this.dy = dy;
+    constructor(diagram, shapes, dx, dy) {
+        super(shapes.length > 1 ? `Move ${shapes.length} shapes` : 'Move shape');
+        Object.assign(this, { shapes, dx, dy, connections: diagram.getConnectionsWithin(shapes) });
     }
-
-    execute() {
-        // setPosition emits SHAPE_UPDATED so connections and handles follow
-        this.shapes.forEach(shape => {
-            shape.setPosition(shape.x + this.dx, shape.y + this.dy);
-        });
+    #move(dx, dy) {
+        this.shapes.forEach(s => { s.x += dx; s.y += dy; s.updateElement(); });
+        this.connections.forEach(c => { c.waypoints.forEach(p => { p.x += dx; p.y += dy; }); });
+        EventBus.getInstance().emit(Events.SHAPES_MOVED, { shapes: this.shapes });
     }
-
-    undo() {
-        this.shapes.forEach(shape => {
-            shape.setPosition(shape.x - this.dx, shape.y - this.dy);
-        });
-    }
+    execute() { this.#move(this.dx, this.dy); }
+    undo() { this.#move(-this.dx, -this.dy); }
 }
 
-/**
- * Command to resize a shape
- */
+/** Moves each shape to its own place (align, distribute, arrange) */
+export class SetPositionsCommand extends Command {
+    /** @param {Array<{shape, x: number, y: number}>} targets */
+    constructor(targets, description = 'Move shapes') {
+        super(description);
+        this.targets = targets;
+        this.origins = targets.map(({ shape }) => ({ shape, x: shape.x, y: shape.y }));
+    }
+    #apply(places) {
+        places.forEach(({ shape, x, y }) => { shape.x = x; shape.y = y; shape.updateElement(); });
+        EventBus.getInstance().emit(Events.SHAPES_MOVED, { shapes: places.map(p => p.shape) });
+    }
+    execute() { this.#apply(this.targets); }
+    undo() { this.#apply(this.origins); }
+}
+
 export class ResizeShapeCommand extends Command {
-    constructor(shape, oldBounds, newBounds) {
-        super(`Resize ${shape.type}`);
-        this.shape = shape;
-        this.oldBounds = oldBounds;
-        this.newBounds = newBounds;
+    constructor(shape, before, after) {
+        super('Resize shape');
+        Object.assign(this, { shape, before, after });
     }
-
-    execute() {
-        // Use setBounds to emit only one event
-        this.shape.setBounds(
-            this.newBounds.x,
-            this.newBounds.y,
-            this.newBounds.width,
-            this.newBounds.height
-        );
-    }
-
-    undo() {
-        // Use setBounds to emit only one event
-        this.shape.setBounds(
-            this.oldBounds.x,
-            this.oldBounds.y,
-            this.oldBounds.width,
-            this.oldBounds.height
-        );
-    }
+    #apply({ x, y, width, height }) { this.shape.setBounds(x, y, width, height); }
+    execute() { this.#apply(this.after); }
+    undo() { this.#apply(this.before); }
 }
 
-/**
- * Command to add a connection
- */
 export class AddConnectionCommand extends Command {
     constructor(diagram, connection) {
-        super(`Connect with ${connection.type}`);
-        this.diagram = diagram;
-        this.connection = connection;
+        super('Add connector');
+        Object.assign(this, { diagram, connection });
     }
-
-    execute() {
-        this.diagram.addConnection(this.connection);
-    }
-
-    undo() {
-        this.diagram.removeConnection(this.connection.id);
-    }
+    execute() { this.diagram.addConnection(this.connection); }
+    undo() { this.diagram.removeConnection(this.connection.id); }
 }
 
-/**
- * Command to remove a connection
- */
 export class RemoveConnectionCommand extends Command {
     constructor(diagram, connection) {
-        super(`Delete connection`);
-        this.diagram = diagram;
-        this.connection = connection;
+        super('Delete connector');
+        Object.assign(this, { diagram, connection });
     }
-
-    execute() {
-        this.diagram.removeConnection(this.connection.id);
-    }
-
-    undo() {
-        this.diagram.addConnection(this.connection);
-    }
+    execute() { this.diagram.removeConnection(this.connection.id); }
+    undo() { this.diagram.addConnection(this.connection); }
 }
 
-/**
- * Command to update a property
- */
+/** Changes one property of a shape or connection */
 export class UpdatePropertyCommand extends Command {
-    constructor(element, property, oldValue, newValue) {
-        super(`Update ${property}`);
-        this.element = element;
-        this.property = property;
-        this.oldValue = oldValue;
-        this.newValue = newValue;
+    constructor(element, key, value) {
+        super(`Change ${key}`);
+        Object.assign(this, { element, key, before: element.properties[key], after: value });
     }
-
-    execute() {
-        this.element.setProperty(this.property, this.newValue);
-    }
-
-    undo() {
-        this.element.setProperty(this.property, this.oldValue);
-    }
+    execute() { this.element.setProperty(this.key, this.after); }
+    undo() { this.element.setProperty(this.key, this.before); }
 }
 
-/**
- * Command to update style
- */
+/** Changes style values of a shape or connection */
 export class UpdateStyleCommand extends Command {
-    constructor(element, oldStyle, newStyle) {
-        super(`Update style`);
+    constructor(element, changes) {
+        super('Change style');
         this.element = element;
-        this.oldStyle = { ...oldStyle };
-        this.newStyle = { ...newStyle };
+        this.after = changes;
+        this.before = Object.fromEntries(Object.keys(changes).map(k => [k, element.style[k]]));
     }
-
-    execute() {
-        this.element.setStyle(this.newStyle);
-    }
-
-    undo() {
-        this.element.setStyle(this.oldStyle);
-    }
+    execute() { this.element.setStyle(this.after); }
+    undo() { this.element.setStyle(this.before); }
 }
 
-/**
- * Command to set absolute positions of several shapes at once
- * (property panel X/Y edits, alignment, distribution)
- */
-export class SetPositionsCommand extends Command {
-    /**
-     * @param {Array<{shape: Shape, from: {x:number,y:number}, to: {x:number,y:number}}>} entries
-     * @param {string} description
-     */
-    constructor(entries, description = 'Move') {
-        super(description);
-        this.entries = entries;
+/** Changes a saved field outside `properties`, such as a lifeline's length */
+export class SetShapeFieldCommand extends Command {
+    constructor(shape, field, before, after) {
+        super('Change length');
+        Object.assign(this, { shape, field, before, after });
     }
-
-    execute() {
-        this.entries.forEach(({ shape, to }) => shape.setPosition(to.x, to.y));
-    }
-
-    undo() {
-        this.entries.forEach(({ shape, from }) => shape.setPosition(from.x, from.y));
-    }
+    execute() { this.shape.setField(this.field, this.after); }
+    undo() { this.shape.setField(this.field, this.before); }
 }
 
-/**
- * Command to attach one end of a connection to a different shape
- */
+/** Attaches one end of a connection to another shape or height */
 export class ReconnectCommand extends Command {
-    /**
-     * @param {Connection} connection
-     * @param {'source'|'target'} end
-     * @param {Shape} newShape
-     * @param {number|null} [newOffsetY] - lifeline offset on the new shape
-     */
-    constructor(connection, end, newShape, newOffsetY = null) {
+    constructor(diagram, connection, end, shape, offsetY = null) {
         super('Reconnect');
-        this.connection = connection;
-        this.end = end;
-        this.newShape = newShape;
-        this.newOffsetY = newOffsetY;
-        this.oldShape = end === 'source' ? connection.sourceShape : connection.targetShape;
+        Object.assign(this, { diagram, connection, end, shape, offsetY });
+        this.oldShape = connection[`${end}Shape`];
         this.oldState = { ...connection[end] };
     }
-
-    execute() {
-        const endState = this.connection[this.end];
-        endState.offsetY = this.newOffsetY;
-        if (this.end === 'source') {
-            this.connection.setSource(this.newShape, 'auto');
-        } else {
-            this.connection.setTarget(this.newShape, 'auto');
-        }
-    }
-
-    undo() {
-        if (this.end === 'source') {
-            this.connection.setSource(this.oldShape, this.oldState.anchor);
-        } else {
-            this.connection.setTarget(this.oldShape, this.oldState.anchor);
-        }
-        Object.assign(this.connection[this.end], this.oldState);
-        this.connection.updateElement();
-    }
+    execute() { this.diagram.attach(this.connection, this.end, this.shape, { offsetY: this.offsetY }); }
+    undo() { this.diagram.attach(this.connection, this.end, this.oldShape, this.oldState); }
 }
 
-/**
- * Command to change a connection's bend points
- */
 export class UpdateWaypointsCommand extends Command {
-    constructor(connection, oldWaypoints, newWaypoints, description = 'Edit bend points') {
+    constructor(connection, before, after, description = 'Bend connector') {
         super(description);
-        this.connection = connection;
-        this.oldWaypoints = oldWaypoints.map(p => ({ x: p.x, y: p.y }));
-        this.newWaypoints = newWaypoints.map(p => ({ x: p.x, y: p.y }));
+        const copy = (points) => points.map(p => ({ x: p.x, y: p.y }));
+        Object.assign(this, { connection, before: copy(before), after: copy(after) });
     }
-
-    execute() {
-        this.connection.setWaypoints(this.newWaypoints);
-    }
-
-    undo() {
-        this.connection.setWaypoints(this.oldWaypoints);
-    }
+    execute() { this.connection.setWaypoints(this.after); }
+    undo() { this.connection.setWaypoints(this.before); }
 }
 
-/**
- * Command to change a shape's z-order (bring to front / send to back)
- */
-export class ReorderShapeCommand extends Command {
-    constructor(diagram, shape, newIndex, description = 'Change order') {
-        super(description);
-        this.diagram = diagram;
-        this.shape = shape;
-        this.newIndex = newIndex;
-        this.oldIndex = null;
-    }
-
-    execute() {
-        this.oldIndex = this.diagram.indexOfShape(this.shape.id);
-        this.diagram.moveShapeToIndex(this.shape.id, this.newIndex);
-    }
-
-    undo() {
-        this.diagram.moveShapeToIndex(this.shape.id, this.oldIndex);
-    }
-}
-
-/**
- * Command to set a plain field on a shape that lives outside `properties`
- * (for example a sequence lifeline's length)
- */
-export class SetShapeFieldCommand extends Command {
-    constructor(shape, field, oldValue, newValue) {
-        super(`Update ${field}`);
-        this.shape = shape;
-        this.field = field;
-        this.oldValue = oldValue;
-        this.newValue = newValue;
-    }
-
-    #apply(value) {
-        this.shape[this.field] = value;
-        this.shape.rerender();
-        this.shape.eventBus.emit(Events.SHAPE_UPDATED, { shape: this.shape, property: this.field, value });
-    }
-
-    execute() {
-        this.#apply(this.newValue);
-    }
-
-    undo() {
-        this.#apply(this.oldValue);
-    }
-}
-
-/**
- * Command to reverse a connection's direction (swap source and target)
- */
+/** Swaps source and target. The line ends stay where UML puts them. */
 export class ReverseConnectionCommand extends Command {
     constructor(connection) {
-        super('Reverse direction');
+        super('Reverse connector');
         this.connection = connection;
     }
-
     execute() {
         const c = this.connection;
         [c.source, c.target] = [c.target, c.source];
         [c.sourceShape, c.targetShape] = [c.targetShape, c.sourceShape];
-        [c.properties.sourceLabel, c.properties.targetLabel] = [c.properties.targetLabel, c.properties.sourceLabel];
+        const { sourceLabel, targetLabel } = c.properties;
+        Object.assign(c.properties, { sourceLabel: targetLabel, targetLabel: sourceLabel });
         c.setWaypoints([...c.waypoints].reverse());
     }
+    undo() { this.execute(); }
+}
 
-    undo() {
-        // Reversing twice restores the original
-        this.execute();
+export class ReorderShapeCommand extends Command {
+    constructor(diagram, shape, index) {
+        super('Change order');
+        Object.assign(this, { diagram, shape, index, before: null });
     }
+    execute() {
+        this.before = this.diagram.indexOfShape(this.shape.id);
+        this.diagram.moveShapeToIndex(this.shape.id, this.index);
+    }
+    undo() { this.diagram.moveShapeToIndex(this.shape.id, this.before); }
+}
+
+/** Moves a sequence message up or down its lifelines */
+export class MoveMessageCommand extends Command {
+    constructor(connection, dy) {
+        super('Move message');
+        Object.assign(this, { connection, dy });
+    }
+    #move(dy) {
+        const c = this.connection;
+        c.source.offsetY += dy;
+        c.target.offsetY += dy;
+        c.setWaypoints(c.waypoints.map(p => ({ x: p.x, y: p.y + dy })));
+    }
+    execute() { this.#move(this.dy); }
+    undo() { this.#move(-this.dy); }
 }

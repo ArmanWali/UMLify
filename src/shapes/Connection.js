@@ -1,29 +1,22 @@
 /**
- * Connection - Base class for all diagram connections/arrows
+ * Connection - a line between two shapes.
  *
- * Geometry:
- *  - Each end is attached to a shape. An end either picks the nearest side
- *    automatically ('auto'), uses a fixed side anchor, or (for sequence
- *    lifelines / activation bars) sits at a vertical offset from the shape's
- *    top so the message moves together with its lifeline.
- *  - Optional waypoints bend the line; routing can be 'straight' or 'orthogonal'.
- *  - A connection whose source and target are the same shape is drawn as a loop.
+ * Ends attach where the line meets the shape's real outline. Where two shapes
+ * line up, the connector is drawn straight; several connectors between the
+ * same shapes are spread apart (see Diagram#updateParallels). Sequence
+ * messages are pinned to a height on their lifeline instead (offsetY).
  */
 
 import { Point, generateId } from '../utils/geometry.js';
 import { EventBus, Events } from '../core/EventBus.js';
+import { DEFAULT_FILL, DEFAULT_STROKE, TEXT_COLOR, Pen, drawLineEnd, svgEl, textWidth } from './draw.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
+const PARALLEL_GAP = 18;
+const DASH = { dashed: '7 5', dotted: '2 4' };
+/** How far the line stops short of its tip, so it doesn't show through the line end */
+const TRIM = { filled: 8, triangle: 14, diamond: 19, 'diamond-filled': 12, 'circle-plus': 15, 'circle-filled': 15 };
 
-function svgEl(tag, attrs = {}) {
-    const el = document.createElementNS(SVG_NS, tag);
-    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
-    return el;
-}
-
-function toPoint(p) {
-    return p instanceof Point ? p : new Point(p.x, p.y);
-}
+const toPoint = (p) => (p instanceof Point ? p : new Point(p.x, p.y));
 
 export class Connection {
     constructor(options = {}) {
@@ -31,664 +24,426 @@ export class Connection {
         this.type = options.type || 'association';
         this.diagramType = options.diagramType || 'generic';
 
-        // Source and target
-        this.source = {
-            shapeId: options.sourceId || null,
-            anchor: options.sourceAnchor || 'auto',
-            // Vertical offset from the shape's top edge (lifeline messages)
-            offsetY: options.sourceOffsetY ?? null,
-            // Legacy absolute Y (files saved before offsets existed)
-            y: options.sourceY ?? null
-        };
-        this.target = {
-            shapeId: options.targetId || null,
-            anchor: options.targetAnchor || 'auto',
-            offsetY: options.targetOffsetY ?? null,
-            y: options.targetY ?? null
-        };
-
-        // Waypoints for custom routing
+        // offsetY: pinned height below the shape's top edge (sequence messages)
+        this.source = { shapeId: null, anchor: 'auto', offsetY: null, ...options.source };
+        this.target = { shapeId: null, anchor: 'auto', offsetY: null, ...options.target };
         this.waypoints = (options.waypoints || []).map(toPoint);
 
-        // Properties
-        this.properties = {
-            label: options.label || '',
-            sourceLabel: '',
-            targetLabel: '',
-            ...options.properties
-        };
-
-        // Style
+        this.properties = { label: '', sourceLabel: '', targetLabel: '', ...options.properties };
         this.style = {
-            stroke: '#333333',
+            stroke: DEFAULT_STROKE,
             strokeWidth: 1.5,
-            lineStyle: 'solid', // 'solid', 'dashed', 'dotted'
-            routing: 'straight', // 'straight', 'orthogonal'
+            lineStyle: 'solid',
+            routing: 'straight',
             sourceArrow: 'none',
-            targetArrow: 'filled', // 'none', 'filled', 'open', 'diamond', 'diamond-filled', 'triangle'
+            targetArrow: 'none',
             ...options.style
         };
 
-        // State
-        this.selected = false;
-        this.hovered = false;
-
-        // DOM element reference
-        this.element = null;
-
-        // Shape references (set by diagram)
         this.sourceShape = null;
         this.targetShape = null;
-
+        this.parallel = { index: 0, count: 1 };
+        this.selected = false;
+        this.element = null;
         this.eventBus = EventBus.getInstance();
     }
 
-    /**
-     * Set source shape
-     * @param {Shape} shape - Source shape
-     * @param {string} anchor - Anchor point
-     */
-    setSource(shape, anchor = 'auto') {
-        this.sourceShape = shape;
-        this.source.shapeId = shape ? shape.id : null;
-        this.source.anchor = anchor;
-        this.updateElement();
+    isSelfLoop() { return !!this.sourceShape && this.sourceShape === this.targetShape; }
+
+    isPinned(end) { return this[end].offsetY !== null && typeof this[`${end}Shape`]?.getPointAtY === 'function'; }
+
+    // ------------------------------------------------------------ geometry
+
+    get #parallelOffset() {
+        const offset = (this.parallel.index - (this.parallel.count - 1) / 2) * PARALLEL_GAP;
+        return this.source.shapeId > this.target.shapeId ? -offset : offset;
     }
 
-    /**
-     * Set target shape
-     * @param {Shape} shape - Target shape
-     * @param {string} anchor - Anchor point
-     */
-    setTarget(shape, anchor = 'auto') {
-        this.targetShape = shape;
-        this.target.shapeId = shape ? shape.id : null;
-        this.target.anchor = anchor;
-        this.updateElement();
-    }
-
-    /**
-     * Convert legacy absolute Y positions into offsets once shapes are linked.
-     */
-    normalizeEnds() {
-        for (const [end, shape] of [[this.source, this.sourceShape], [this.target, this.targetShape]]) {
-            if (shape && end.y !== null && end.y !== undefined && (end.offsetY === null || end.offsetY === undefined)) {
-                end.offsetY = end.y - shape.y;
-            }
-            end.y = null;
+    /** Where a free or fixed end meets its shape when the line heads to `towards` */
+    #attach(end, towards) {
+        const shape = this[`${end}Shape`];
+        if (this.isPinned(end)) return shape.getPointAtY(shape.y + this[end].offsetY, towards);
+        if (this[end].anchor && this[end].anchor !== 'auto') return shape.sidePoint(this[end].anchor);
+        const { box } = shape.getOutline();
+        // Leave at a right angle when the target is straight above, below or beside
+        if (towards.x > box.left + 2 && towards.x < box.right - 2) {
+            return shape.exitPoint(new Point(towards.x, box.centerY), 0, towards.y - box.centerY || 1);
         }
+        if (towards.y > box.top + 2 && towards.y < box.bottom - 2) {
+            return shape.exitPoint(new Point(box.centerX, towards.y), towards.x - box.centerX || 1, 0);
+        }
+        return shape.exitPoint(box.center, towards.x - box.centerX, towards.y - box.centerY);
     }
 
-    isSelfLoop() {
-        return !!this.sourceShape && this.sourceShape === this.targetShape;
-    }
+    #isFree(end) { return !this.isPinned(end) && (!this[end].anchor || this[end].anchor === 'auto'); }
 
-    /**
-     * Point where an end of the connection meets its shape
-     * @param {Shape} shape - Attached shape
-     * @param {Object} end - this.source or this.target
-     * @param {Point} towards - Point the line heads to (used for auto anchors)
-     * @returns {Point}
-     */
-    getEndpointOn(shape, end, towards) {
-        if (end.offsetY !== null && end.offsetY !== undefined) {
-            const y = shape.y + end.offsetY;
-            if (typeof shape.getLifelineConnectionPoint === 'function') {
-                return toPoint(shape.getLifelineConnectionPoint(y));
-            }
-            if (typeof shape.getConnectionPointAtY === 'function') {
-                const side = towards && towards.x < shape.x + shape.width / 2 ? 'left' : 'right';
-                return toPoint(shape.getConnectionPointAtY(y, side));
-            }
+    /** Direct connection between two free ends: [start, end, axis] */
+    #directEnds() {
+        const [a, b] = [this.sourceShape, this.targetShape];
+        const A = a.getOutline().box;
+        const B = b.getOutline().box;
+        const offset = this.#parallelOffset;
+
+        if (a.containsShape(b) || b.containsShape(a)) {
+            // One inside the other: go to the nearest side of the outer shape
+            const inner = a.containsShape(b) ? B : A;
+            const outer = inner === A ? B : A;
+            const [dx, dy] = [
+                [inner.left - outer.left, -1, 0], [outer.right - inner.right, 1, 0],
+                [inner.top - outer.top, 0, -1], [outer.bottom - inner.bottom, 0, 1]
+            ].reduce((m, c) => (c[0] < m[0] ? c : m)).slice(1);
+            const from = inner.center;
+            return [a.exitPoint(from, dx, dy), b.exitPoint(from, dx, dy), dx ? 'x' : 'y'];
         }
 
-        if (end.anchor && end.anchor !== 'auto') {
-            const p = shape.getConnectionPoints()[end.anchor];
-            if (p) return toPoint(p);
+        const [small, big] = A.width * A.height <= B.width * B.height ? [A, B] : [B, A];
+        const lane = (min, max, centre) => {
+            const lo = Math.max(small[min], big[min]);
+            const hi = Math.min(small[max], big[max]);
+            if (hi - lo < 12) return null;
+            const mid = small[centre] > lo && small[centre] < hi ? small[centre] : (lo + hi) / 2;
+            return Math.max(lo + 2, Math.min(hi - 2, mid + offset));
+        };
+        const apartX = A.right <= B.left || B.right <= A.left;
+        const apartY = A.bottom <= B.top || B.bottom <= A.top;
+
+        const y = apartX ? lane('top', 'bottom', 'centerY') : null;
+        if (y !== null) {
+            const d = B.centerX - A.centerX;
+            return [a.exitPoint(new Point(A.centerX, y), d, 0), b.exitPoint(new Point(B.centerX, y), -d, 0), 'x'];
+        }
+        const x = apartY ? lane('left', 'right', 'centerX') : null;
+        if (x !== null) {
+            const d = B.centerY - A.centerY;
+            return [a.exitPoint(new Point(x, A.centerY), 0, d), b.exitPoint(new Point(x, B.centerY), 0, -d), 'y'];
         }
 
-        return toPoint(shape.getNearestConnectionPoint(toPoint(towards || shape.getBounds().center)).point);
-    }
-
-    /**
-     * Get the start point of the connection
-     * @returns {Point}
-     */
-    getStartPoint() {
-        if (!this.sourceShape) return new Point(0, 0);
-        const towards = this.waypoints[0] || (this.targetShape ? this.targetShape.getBounds().center : null);
-        return this.getEndpointOn(this.sourceShape, this.source, towards);
-    }
-
-    /**
-     * Get the end point of the connection
-     * @returns {Point}
-     */
-    getEndPoint() {
-        if (!this.targetShape) return new Point(0, 0);
-        const towards = this.waypoints[this.waypoints.length - 1] ||
-            (this.sourceShape ? this.sourceShape.getBounds().center : null);
-        return this.getEndpointOn(this.targetShape, this.target, towards);
-    }
-
-    /**
-     * Loop drawn when a shape connects to itself
-     * @returns {Point[]}
-     */
-    getSelfLoopPath() {
-        const shape = this.sourceShape;
-        if (this.source.offsetY !== null && this.source.offsetY !== undefined) {
-            // Sequence self-call: out to the right of the lifeline and back down
-            const start = this.getEndpointOn(shape, this.source, new Point(shape.x + shape.width, 0));
-            const out = 40;
-            const drop = 30;
-            return [
-                start,
-                new Point(start.x + out, start.y),
-                new Point(start.x + out, start.y + drop),
-                new Point(start.x, start.y + drop)
-            ];
-        }
-        const b = shape.getBounds();
-        const inset = Math.min(20, b.width / 3, b.height / 3);
-        const reach = 30;
+        const dx = B.centerX - A.centerX;
+        const dy = B.centerY - A.centerY;
+        const len = Math.hypot(dx, dy) || 1;
+        const shift = { x: (-dy / len) * offset, y: (dx / len) * offset };
         return [
-            new Point(b.right - inset, b.top),
-            new Point(b.right - inset, b.top - reach),
-            new Point(b.right + reach, b.top - reach),
-            new Point(b.right + reach, b.top + inset),
-            new Point(b.right, b.top + inset)
+            a.exitPoint(new Point(A.centerX + shift.x, A.centerY + shift.y), dx, dy),
+            b.exitPoint(new Point(B.centerX + shift.x, B.centerY + shift.y), -dx, -dy),
+            null
         ];
     }
 
-    /**
-     * Points before routing is applied: ends plus user waypoints
-     * @returns {Point[]}
-     */
-    getBasePath() {
-        if (!this.sourceShape || !this.targetShape) return [];
-        if (this.isSelfLoop() && this.waypoints.length === 0) {
-            return this.getSelfLoopPath();
+    #selfLoop() {
+        const shape = this.sourceShape;
+        const step = this.parallel.index * 14;
+        if (this.isPinned('source')) {
+            const start = shape.getPointAtY(shape.y + this.source.offsetY);
+            return [start, new Point(start.x + 40, start.y), new Point(start.x + 40, start.y + 30), new Point(start.x, start.y + 30)];
         }
-        return [this.getStartPoint(), ...this.waypoints, this.getEndPoint()];
+        const { box } = shape.getOutline();
+        const inset = Math.min(24, box.width / 3);
+        const drop = Math.min(24, box.height / 3);
+        const reach = 28 + step;
+        const start = shape.exitPoint(new Point(box.right - inset, box.centerY), 0, -1);
+        const end = shape.exitPoint(new Point(box.centerX, box.top + drop), 1, 0);
+        return [
+            start, new Point(start.x, box.top - reach), new Point(box.right + reach, box.top - reach),
+            new Point(box.right + reach, end.y), end
+        ];
     }
 
-    /**
-     * All points of the rendered connection path
-     * @returns {Point[]}
-     */
+    /** Ends plus the user's bend points, before routing */
+    getBasePath() {
+        const { sourceShape: a, targetShape: b, waypoints } = this;
+        if (!a || !b) return [];
+        if (this.isSelfLoop() && waypoints.length === 0) return this.#selfLoop();
+        if (waypoints.length === 0 && this.#isFree('source') && this.#isFree('target')) {
+            return this.#directEnds().slice(0, 2);
+        }
+        let start = this.#attach('source', waypoints[0] || b.getOutline().box.center);
+        const end = this.#attach('target', waypoints.at(-1) || start);
+        if (!waypoints.length && this.#isFree('source')) start = this.#attach('source', end);
+        return [start, ...waypoints, end];
+    }
+
+    /** All points of the drawn line */
     getPath() {
         const base = this.getBasePath();
-        if (this.style.routing !== 'orthogonal' || base.length < 2 || this.isSelfLoop()) {
-            return base;
-        }
-        return Connection.orthogonalize(base);
-    }
+        if (this.style.routing !== 'orthogonal' || base.length < 2 || (this.isSelfLoop() && !this.waypoints.length)) return base;
+        if (this.waypoints.length === 0 && this.#isFree('source') && this.#isFree('target')) return this.#elbow(base);
 
-    /**
-     * Turn a polyline into horizontal/vertical segments with elbow bends
-     * @param {Point[]} points
-     * @returns {Point[]}
-     */
-    static orthogonalize(points) {
-        const out = [points[0]];
-        for (let i = 0; i < points.length - 1; i++) {
-            const a = points[i];
-            const b = points[i + 1];
-            if (a.x !== b.x && a.y !== b.y) {
-                if (Math.abs(b.x - a.x) >= Math.abs(b.y - a.y)) {
-                    const mx = (a.x + b.x) / 2;
-                    out.push(new Point(mx, a.y), new Point(mx, b.y));
-                } else {
-                    const my = (a.y + b.y) / 2;
-                    out.push(new Point(a.x, my), new Point(b.x, my));
-                }
+        // With bend points: turn once on the way to each of them
+        const out = [base[0]];
+        let horizontal = Math.abs(base[1].x - base[0].x) >= Math.abs(base[1].y - base[0].y);
+        for (let i = 1; i < base.length; i++) {
+            const p = out.at(-1);
+            const q = base[i];
+            if (p.x !== q.x && p.y !== q.y) {
+                out.push(horizontal ? new Point(q.x, p.y) : new Point(p.x, q.y));
+                horizontal = !horizontal;
+            } else {
+                horizontal = p.y === q.y;
             }
-            out.push(b);
+            out.push(q);
         }
         return out;
     }
 
-    /**
-     * Set selection state
-     * @param {boolean} selected - Selection state
-     */
-    setSelected(selected) {
-        this.selected = selected;
-        if (this.element) {
-            this.element.classList.toggle('connector--selected', selected);
-            const handles = this.element.querySelector('.connector__handles');
-            if (handles) handles.style.display = selected ? '' : 'none';
+    #elbow(direct) {
+        if (this.#directEnds()[2]) return direct; // already horizontal or vertical
+        const [a, b] = [this.sourceShape, this.targetShape];
+        const A = a.getOutline().box;
+        const B = b.getOutline().box;
+        const offset = this.#parallelOffset;
+        const gapX = Math.max(B.left - A.right, A.left - B.right);
+        const gapY = Math.max(B.top - A.bottom, A.top - B.bottom);
+        if (gapX >= gapY) {
+            const d = B.centerX > A.centerX ? 1 : -1;
+            const s = a.exitPoint(new Point(A.centerX, A.centerY + offset), d, 0);
+            const e = b.exitPoint(new Point(B.centerX, B.centerY + offset), -d, 0);
+            const mid = (s.x + e.x) / 2 + offset;
+            return [s, new Point(mid, s.y), new Point(mid, e.y), e];
         }
+        const d = B.centerY > A.centerY ? 1 : -1;
+        const s = a.exitPoint(new Point(A.centerX + offset, A.centerY), 0, d);
+        const e = b.exitPoint(new Point(B.centerX + offset, B.centerY), 0, -d);
+        const mid = (s.y + e.y) / 2 + offset;
+        return [s, new Point(s.x, mid), new Point(e.x, mid), e];
     }
 
-    /**
-     * Update a property
-     * @param {string} key - Property key
-     * @param {*} value - Property value
-     */
-    setProperty(key, value) {
-        this.properties[key] = value;
-        this.updateElement();
-        this.eventBus.emit(Events.CONNECTION_UPDATED, { connection: this, property: key, value });
-    }
-
-    /**
-     * Update style (line style, arrows, routing, colour)
-     * @param {Object} style - Style properties to update
-     */
-    setStyle(style) {
-        Object.assign(this.style, style);
-        this.updateElement();
-        this.eventBus.emit(Events.CONNECTION_UPDATED, { connection: this, property: 'style' });
-    }
-
-    /**
-     * Replace all waypoints (used by commands)
-     * @param {Point[]} waypoints
-     */
-    setWaypoints(waypoints) {
-        this.waypoints = waypoints.map(toPoint);
-        this.updateElement();
-        this.eventBus.emit(Events.CONNECTION_UPDATED, { connection: this, property: 'waypoints' });
-    }
-
-    /**
-     * Render the connection to SVG
-     * @param {SVGElement} container - Parent SVG container
-     * @returns {SVGElement} The connection element
-     */
-    render(container) {
-        this.element = svgEl('g', {
-            class: `connector connector-${this.type}`,
-            'data-id': this.id
-        });
-
-        // Invisible wide hit area for easier clicking
-        this.element.appendChild(svgEl('path', {
-            class: 'connector__hitarea',
-            fill: 'none',
-            stroke: 'transparent',
-            'stroke-width': '12'
-        }));
-
-        // Visible line
-        this.element.appendChild(svgEl('path', { class: 'connector__line', fill: 'none' }));
-
-        this.element.appendChild(svgEl('g', { class: 'connector__labels' }));
-        this.element.appendChild(svgEl('g', { class: 'connector__handles' }));
-
-        container.appendChild(this.element);
-        this.updateElement();
-        this.setSelected(this.selected);
-        return this.element;
-    }
-
-    /**
-     * Apply stroke, dash pattern and arrow markers to the visible line
-     * @param {SVGPathElement} line
-     */
-    applyLineStyle(line) {
-        // The stylesheet strokes lines with var(--shape-stroke); pass our colour down
-        this.element?.style.setProperty('--shape-stroke', this.style.stroke);
-        line.setAttribute('stroke', this.style.stroke);
-        line.setAttribute('stroke-width', this.style.strokeWidth);
-
-        if (this.style.lineStyle === 'dashed') {
-            line.setAttribute('stroke-dasharray', '8 4');
-        } else if (this.style.lineStyle === 'dotted') {
-            line.setAttribute('stroke-dasharray', '3 3');
-        } else {
-            line.removeAttribute('stroke-dasharray');
-        }
-
-        if (this.style.targetArrow && this.style.targetArrow !== 'none') {
-            line.setAttribute('marker-end', `url(#arrow-${this.style.targetArrow})`);
-        } else {
-            line.removeAttribute('marker-end');
-        }
-        if (this.style.sourceArrow && this.style.sourceArrow !== 'none') {
-            line.setAttribute('marker-start', `url(#arrow-${this.style.sourceArrow})`);
-        } else {
-            line.removeAttribute('marker-start');
-        }
-    }
-
-    /**
-     * Build SVG path data from points
-     * @param {Point[]} points - Path points
-     * @returns {string} SVG path data
-     */
-    buildPathData(points) {
-        if (points.length < 2) return '';
-
-        let d = `M ${points[0].x} ${points[0].y}`;
-        for (let i = 1; i < points.length; i++) {
-            d += ` L ${points[i].x} ${points[i].y}`;
-        }
-        return d;
-    }
-
-    /**
-     * Text shown at the middle of the line
-     * @returns {string}
-     */
-    getLabelText() {
-        const { label, sequenceNumber } = this.properties;
-        if (sequenceNumber && label) return `${sequenceNumber}: ${label}`;
-        return label || (sequenceNumber ? String(sequenceNumber) : '');
-    }
-
-    /**
-     * Midpoint of the path measured along its length
-     * @param {Point[]} path
-     * @returns {{point: Point, horizontal: boolean}}
-     */
+    /** Midpoint measured along the path */
     static midpointOf(path) {
-        const lengths = [];
-        let total = 0;
-        for (let i = 0; i < path.length - 1; i++) {
-            const len = path[i].distanceTo(path[i + 1]);
-            lengths.push(len);
-            total += len;
-        }
-        let remaining = total / 2;
+        const lengths = path.slice(1).map((p, i) => path[i].distanceTo(p));
+        let rest = lengths.reduce((a, b) => a + b, 0) / 2;
         for (let i = 0; i < lengths.length; i++) {
-            if (remaining <= lengths[i] || i === lengths.length - 1) {
-                const t = lengths[i] === 0 ? 0 : remaining / lengths[i];
-                const a = path[i];
-                const b = path[i + 1];
+            if (rest <= lengths[i] || i === lengths.length - 1) {
+                const t = lengths[i] ? rest / lengths[i] : 0;
+                const [a, b] = [path[i], path[i + 1]];
+                const dx = b.x - a.x;
+                const dy = b.y - a.y;
                 return {
-                    point: new Point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t),
-                    horizontal: Math.abs(b.x - a.x) >= Math.abs(b.y - a.y)
+                    point: new Point(a.x + dx * t, a.y + dy * t),
+                    ux: dx / (lengths[i] || 1),
+                    uy: dy / (lengths[i] || 1)
                 };
             }
-            remaining -= lengths[i];
+            rest -= lengths[i];
         }
-        return { point: path[0], horizontal: true };
+        return { point: path[0], ux: 1, uy: 0 };
     }
 
-    /**
-     * Draw a text label with a white backing rectangle
-     */
-    drawLabel(group, text, x, y, className, anchor = 'middle') {
-        const bg = svgEl('rect', { class: 'connector__label-bg', rx: '3' });
-        group.appendChild(bg);
-        const label = svgEl('text', {
-            class: className,
-            x, y,
-            'text-anchor': anchor,
-            'dominant-baseline': 'middle'
-        });
-        label.textContent = text;
-        group.appendChild(label);
-
-        let width = text.length * 7;
-        try {
-            if (label.isConnected) width = label.getComputedTextLength() || width;
-        } catch (e) { /* not rendered yet */ }
-        const left = anchor === 'middle' ? x - width / 2 : (anchor === 'end' ? x - width : x);
-        bg.setAttribute('x', left - 4);
-        bg.setAttribute('y', y - 9);
-        bg.setAttribute('width', width + 8);
-        bg.setAttribute('height', 18);
-    }
-
-    /**
-     * Render all labels (middle label and end labels such as multiplicities)
-     * @param {SVGGElement} group
-     * @param {Point[]} path
-     */
-    renderLabels(group, path) {
-        while (group.firstChild) group.removeChild(group.firstChild);
-        if (path.length < 2) return;
-
-        const text = this.getLabelText();
-        if (text) {
-            const { point, horizontal } = Connection.midpointOf(path);
-            // Messages and horizontal lines read better with the label above the line
-            const dy = horizontal ? -12 : 0;
-            const dx = horizontal ? 0 : 8;
-            this.drawLabel(group, text, point.x + dx, point.y + dy, 'connector__label', horizontal ? 'middle' : 'start');
-        }
-
-        const endLabel = (value, from, to, cls) => {
-            if (!value) return;
-            const len = from.distanceTo(to) || 1;
-            const ux = (to.x - from.x) / len;
-            const uy = (to.y - from.y) / len;
-            // 16px along the line, 12px to its side
-            const x = from.x + ux * 16 - uy * 12;
-            const y = from.y + uy * 16 + ux * 12;
-            this.drawLabel(group, value, x, y, `connector__label connector__label--end ${cls}`);
-        };
-        endLabel(this.properties.sourceLabel, path[0], path[1], 'connector__label--source');
-        endLabel(this.properties.targetLabel, path[path.length - 1], path[path.length - 2], 'connector__label--target');
-    }
-
-    /**
-     * Render selection handles: endpoints, waypoints and "add bend" points
-     * @param {SVGGElement} group
-     */
-    renderHandles(group) {
-        while (group.firstChild) group.removeChild(group.firstChild);
-        group.style.display = this.selected ? '' : 'none';
-
-        const base = this.getBasePath();
-        if (base.length < 2) return;
-        const start = base[0];
-        const end = base[base.length - 1];
-
-        group.appendChild(svgEl('circle', {
-            class: 'connector__endpoint connector__endpoint--source',
-            cx: start.x, cy: start.y, r: 6
-        }));
-        group.appendChild(svgEl('circle', {
-            class: 'connector__endpoint connector__endpoint--target',
-            cx: end.x, cy: end.y, r: 6
-        }));
-
-        if (this.isSelfLoop() && this.waypoints.length === 0) return;
-
-        // One "add bend" handle in the middle of every base segment
-        for (let i = 0; i < base.length - 1; i++) {
-            const a = base[i];
-            const b = base[i + 1];
-            group.appendChild(svgEl('circle', {
-                class: 'connector__add-waypoint',
-                cx: (a.x + b.x) / 2,
-                cy: (a.y + b.y) / 2,
-                r: 5,
-                'data-insert-index': i
-            }));
-        }
-
-        this.waypoints.forEach((wp, i) => {
-            group.appendChild(svgEl('rect', {
-                class: 'connector__waypoint',
-                x: wp.x - 5, y: wp.y - 5, width: 10, height: 10,
-                'data-waypoint-index': i
-            }));
-        });
-    }
-
-    /**
-     * Update element to match current state
-     */
-    updateElement() {
-        if (!this.element) return;
-
-        const path = this.getPath();
-        const pathData = this.buildPathData(path);
-
-        const hitArea = this.element.querySelector('.connector__hitarea');
-        if (hitArea) hitArea.setAttribute('d', pathData);
-
-        const line = this.element.querySelector('.connector__line');
-        if (line) {
-            line.setAttribute('d', pathData);
-            this.applyLineStyle(line);
-        }
-
-        const labels = this.element.querySelector('.connector__labels');
-        if (labels) this.renderLabels(labels, path);
-
-        const handles = this.element.querySelector('.connector__handles');
-        if (handles) this.renderHandles(handles);
-    }
-
-    /**
-     * Add a waypoint at the given position
-     * @param {Point} point - Position for new waypoint
-     * @param {number} index - Index to insert at (default: end)
-     */
-    addWaypoint(point, index = -1) {
-        if (index < 0 || index > this.waypoints.length) {
-            index = this.waypoints.length;
-        }
-        this.waypoints.splice(index, 0, toPoint(point));
-        this.updateElement();
-    }
-
-    /**
-     * Move a waypoint
-     * @param {number} index - Waypoint index
-     * @param {Point} point - New position
-     */
-    moveWaypoint(index, point) {
-        if (index >= 0 && index < this.waypoints.length) {
-            this.waypoints[index] = toPoint(point);
-            this.updateElement();
-        }
-    }
-
-    /**
-     * Remove a waypoint
-     * @param {number} index - Waypoint index
-     */
-    removeWaypoint(index) {
-        if (index >= 0 && index < this.waypoints.length) {
-            this.waypoints.splice(index, 1);
-            this.updateElement();
-        }
-    }
-
-    /**
-     * Remove the connection from DOM
-     */
-    remove() {
-        if (this.element && this.element.parentNode) {
-            this.element.parentNode.removeChild(this.element);
-        }
-        this.element = null;
-    }
-
-    /**
-     * Check if a point is near the connection line
-     * @param {Point} point - Point to check
-     * @param {number} threshold - Distance threshold
-     * @returns {boolean}
-     */
-    isPointNear(point, threshold = 10) {
-        const path = this.getPath();
-        for (let i = 0; i < path.length - 1; i++) {
-            const dist = this.pointToLineDistance(point, path[i], path[i + 1]);
-            if (dist <= threshold) return true;
-        }
-        return false;
-    }
-
-    /**
-     * Bounding box of the drawn path
-     * @returns {{x:number,y:number,width:number,height:number}|null}
-     */
+    /** Box around the line and its labels */
     getPathBounds() {
         const path = this.getPath();
-        if (path.length === 0) return null;
+        if (path.length < 2) return null;
         const xs = path.map(p => p.x);
         const ys = path.map(p => p.y);
+        for (const l of this.#labels(path)) {
+            const left = l.anchor === 'middle' ? l.x - l.width / 2 : l.anchor === 'end' ? l.x - l.width : l.x;
+            xs.push(left, left + l.width);
+            ys.push(l.y - 9, l.y + 9);
+        }
         const x = Math.min(...xs);
         const y = Math.min(...ys);
         return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
     }
 
-    /**
-     * Calculate distance from point to line segment
-     * @param {Point} point - Point
-     * @param {Point} lineStart - Line start
-     * @param {Point} lineEnd - Line end
-     * @returns {number} Distance
-     */
-    pointToLineDistance(point, lineStart, lineEnd) {
-        const A = point.x - lineStart.x;
-        const B = point.y - lineStart.y;
-        const C = lineEnd.x - lineStart.x;
-        const D = lineEnd.y - lineStart.y;
+    // ------------------------------------------------------------ labels
 
-        const dot = A * C + B * D;
-        const lenSq = C * C + D * D;
-        const param = lenSq !== 0 ? dot / lenSq : -1;
+    getLabelText() {
+        const { label, sequenceNumber } = this.properties;
+        return sequenceNumber ? `${sequenceNumber}${label ? `: ${label}` : ''}` : label;
+    }
 
-        let xx, yy;
-
-        if (param < 0) {
-            xx = lineStart.x;
-            yy = lineStart.y;
-        } else if (param > 1) {
-            xx = lineEnd.x;
-            yy = lineEnd.y;
-        } else {
-            xx = lineStart.x + param * C;
-            yy = lineStart.y + param * D;
+    #labels(path) {
+        const labels = [];
+        const add = (text, x, y, anchor, kind, backed) => {
+            labels.push({ text, x, y, anchor, kind, backed, width: textWidth(text, 12) });
+        };
+        const text = this.getLabelText();
+        if (text) {
+            const { point, ux } = Connection.midpointOf(path);
+            if (this.isSelfLoop() && this.isPinned('source')) add(text, path[1].x + 8, path[1].y + 15, 'start', 'middle');
+            else if (Math.abs(ux) > 0.97) add(text, point.x, point.y - (this.style.middle ? 22 : 11), 'middle', 'middle');
+            else add(text, point.x, point.y, 'middle', 'middle', true);
         }
+        const end = (value, tip, next, kind) => {
+            if (!value) return;
+            const len = tip.distanceTo(next) || 1;
+            const ux = (next.x - tip.x) / len;
+            const uy = (next.y - tip.y) / len;
+            if (Math.abs(ux) >= Math.abs(uy)) add(value, tip.x + Math.sign(ux) * 8, tip.y + uy * 16 - 12, ux > 0 ? 'start' : 'end', kind);
+            else add(value, tip.x + ux * 22 + 12, tip.y + Math.sign(uy) * 14, 'start', kind);
+        };
+        end(this.properties.sourceLabel, path[0], path[1], 'source');
+        end(this.properties.targetLabel, path.at(-1), path.at(-2), 'target');
+        return labels;
+    }
 
-        const dx = point.x - xx;
-        const dy = point.y - yy;
-        return Math.sqrt(dx * dx + dy * dy);
+    // ------------------------------------------------------------ changes
+
+    setSelected(selected) {
+        if (this.selected === selected) return;
+        this.selected = selected;
+        this.element?.classList.toggle('connector--selected', selected);
+        this.#drawHandles();
+    }
+
+    #changed(property) {
+        this.updateElement();
+        this.eventBus.emit(Events.CONNECTION_UPDATED, { connection: this, property });
+    }
+
+    setProperty(key, value) {
+        this.properties[key] = value;
+        this.#changed(key);
+    }
+
+    setStyle(style) {
+        Object.assign(this.style, style);
+        this.#changed('style');
+    }
+
+    setWaypoints(waypoints) {
+        this.waypoints = waypoints.map(toPoint);
+        this.#changed('waypoints');
+    }
+
+    // ------------------------------------------------------------ rendering
+
+    render(container) {
+        this.element = svgEl('g', { class: `connector connector-${this.type}`, 'data-id': this.id });
+        this.handles = null;
+        this.element.append(
+            svgEl('path', { class: 'connector__hitarea', fill: 'none', stroke: 'transparent', 'stroke-width': 16 }),
+            svgEl('path', { class: 'connector__line', fill: 'none' }),
+            svgEl('g', { class: 'connector__ends' }),
+            svgEl('g', { class: 'connector__labels' })
+        );
+        this.element.classList.toggle('connector--selected', this.selected);
+        container.appendChild(this.element);
+        this.updateElement();
+        return this.element;
+    }
+
+    updateElement() {
+        if (!this.element) return;
+        const [hit, line, ends, labels] = this.element.children;
+        const path = this.getPath();
+        this.element.removeAttribute('transform');
+        ends.replaceChildren();
+        labels.replaceChildren();
+        if (path.length < 2) return;
+
+        const data = (points) => points.map((p, i) => `${i ? 'L' : 'M'} ${p.x} ${p.y}`).join(' ');
+        hit.setAttribute('d', data(path));
+
+        const { stroke, strokeWidth, lineStyle, sourceArrow, targetArrow, middle } = this.style;
+        const auto = stroke.toUpperCase() === DEFAULT_STROKE;
+        const visible = [...path];
+        this.#trim(visible, 0, 1, TRIM[sourceArrow]);
+        this.#trim(visible, visible.length - 1, visible.length - 2, TRIM[targetArrow]);
+        line.setAttribute('d', data(visible));
+        line.setAttribute('stroke', stroke);
+        line.setAttribute('stroke-width', strokeWidth);
+        line.setAttribute('stroke-linejoin', 'round');
+        line.classList.toggle('auto-stroke', auto);
+        if (DASH[lineStyle]) line.setAttribute('stroke-dasharray', DASH[lineStyle]);
+        else line.removeAttribute('stroke-dasharray');
+
+        const pen = new Pen(ends, { fill: DEFAULT_FILL, stroke, strokeWidth });
+        const endAt = (kind, tip, from) => {
+            const len = tip.distanceTo(from) || 1;
+            drawLineEnd(pen, kind, tip, (tip.x - from.x) / len, (tip.y - from.y) / len);
+        };
+        endAt(sourceArrow, path[0], path[1]);
+        endAt(targetArrow, path.at(-1), path.at(-2));
+        if (middle === 'assembly') this.#drawAssembly(pen, path);
+
+        for (const l of this.#labels(path)) {
+            if (l.backed) {
+                labels.appendChild(svgEl('rect', {
+                    class: 'paper', fill: '#FFFFFF', x: l.x - l.width / 2 - 4, y: l.y - 9, width: l.width + 8, height: 18, rx: 3
+                }));
+            }
+            const text = svgEl('text', {
+                class: `connector__label connector__label--${l.kind} auto-text`,
+                x: l.x, y: l.y, 'text-anchor': l.anchor, 'dominant-baseline': 'central', 'font-size': 12, fill: TEXT_COLOR
+            });
+            text.textContent = l.text;
+            labels.appendChild(text);
+        }
+        this.#drawHandles();
+    }
+
+    #trim(points, i, j, amount) {
+        if (!amount) return;
+        const len = points[i].distanceTo(points[j]);
+        if (len <= amount) return;
+        const t = amount / len;
+        points[i] = new Point(points[i].x + (points[j].x - points[i].x) * t, points[i].y + (points[j].y - points[i].y) * t);
+    }
+
+    /** Ball and socket: the source requires what the target provides */
+    #drawAssembly(pen, path) {
+        const { point: p, ux, uy } = Connection.midpointOf(path);
+        pen.ellipse(p.x, p.y, 12, 12, { stroke: false }).setAttribute('class', 'paper');
+        pen.line(p.x + ux * 6, p.y + uy * 6, p.x + ux * 12, p.y + uy * 12);
+        pen.ellipse(p.x, p.y, 6, 6);
+        const a = { x: p.x - uy * 11, y: p.y + ux * 11 };
+        const b = { x: p.x + uy * 11, y: p.y - ux * 11 };
+        pen.path(`M ${a.x} ${a.y} A 11 11 0 0 1 ${b.x} ${b.y}`, { fill: 'none' });
     }
 
     /**
-     * Serialize to JSON
-     * @returns {Object}
+     * Handles for editing, present only while selected. They live in the top
+     * layer so an end handle on a shape's edge isn't covered by the shape.
      */
+    #drawHandles() {
+        this.handles?.remove();
+        this.handles = null;
+        if (!this.selected || !this.element?.isConnected) return;
+        const group = svgEl('g', { class: 'connector__handles', 'data-connection-id': this.id });
+        this.element.ownerSVGElement.querySelector('#interaction-layer').appendChild(group);
+        this.handles = group;
+        const base = this.getBasePath();
+        if (base.length < 2) return;
+
+        if (!this.isSelfLoop() || this.waypoints.length) {
+            const bends = this.style.routing === 'orthogonal' && !this.waypoints.length
+                ? [[Connection.midpointOf(this.getPath()).point, 0]]
+                : base.slice(1).map((p, i) => [new Point((p.x + base[i].x) / 2, (p.y + base[i].y) / 2), i]);
+            for (const [p, i] of bends) {
+                group.appendChild(svgEl('circle', { class: 'connector__add-waypoint', cx: p.x, cy: p.y, r: 5, 'data-insert-index': i }));
+            }
+        }
+        this.waypoints.forEach((p, i) => {
+            group.appendChild(svgEl('rect', { class: 'connector__waypoint', x: p.x - 5, y: p.y - 5, width: 10, height: 10, rx: 2, 'data-waypoint-index': i }));
+        });
+        for (const [end, p] of [['source', base[0]], ['target', base.at(-1)]]) {
+            group.appendChild(svgEl('circle', { class: `connector__endpoint connector__endpoint--${end}`, cx: p.x, cy: p.y, r: 6 }));
+        }
+    }
+
+    remove() {
+        this.handles?.remove();
+        this.handles = null;
+        this.element?.remove();
+        this.element = null;
+    }
+
+    // ------------------------------------------------------------ JSON
+
     toJSON() {
         return {
             id: this.id,
             type: this.type,
             diagramType: this.diagramType,
-            source: { shapeId: this.source.shapeId, anchor: this.source.anchor, offsetY: this.source.offsetY },
-            target: { shapeId: this.target.shapeId, anchor: this.target.anchor, offsetY: this.target.offsetY },
+            source: { ...this.source },
+            target: { ...this.target },
             waypoints: this.waypoints.map(p => ({ x: p.x, y: p.y })),
             properties: structuredClone(this.properties),
             style: { ...this.style }
         };
     }
 
-    /**
-     * Create connection from JSON
-     * @param {Object} data - JSON data
-     * @param {Object} [overrides] - e.g. new id / remapped shape ids when pasting
-     * @returns {Connection}
-     */
     static fromJSON(data, overrides = {}) {
-        const source = data.source || {};
-        const target = data.target || {};
-        return new Connection({
-            id: data.id,
-            type: data.type,
-            diagramType: data.diagramType,
-            sourceId: source.shapeId,
-            sourceAnchor: source.anchor,
-            sourceOffsetY: source.offsetY,
-            sourceY: source.y,
-            targetId: target.shapeId,
-            targetAnchor: target.anchor,
-            targetOffsetY: target.offsetY,
-            targetY: target.y,
-            waypoints: data.waypoints || [],
-            properties: structuredClone(data.properties || {}),
-            style: { ...(data.style || {}) },
-            ...overrides
-        });
+        return new Connection({ ...structuredClone(data), ...overrides });
     }
 }

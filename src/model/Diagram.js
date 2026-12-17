@@ -1,5 +1,6 @@
 /**
- * Diagram Model - Central data structure for a diagram
+ * Diagram Model - the shapes and connections of one diagram.
+ * Map order is z-order: first is at the back.
  */
 
 import { EventBus, Events } from '../core/EventBus.js';
@@ -11,277 +12,153 @@ export class Diagram {
     constructor(options = {}) {
         this.id = options.id || generateId('diagram');
         this.type = options.type || 'sequence';
-        this.name = options.name || 'Untitled Diagram';
+        this.name = options.name || 'Untitled';
         this.created = options.created || new Date().toISOString();
-        this.modified = options.modified || new Date().toISOString();
-
-        // Collections
+        this.modified = options.modified || this.created;
         this.shapes = new Map();
         this.connections = new Map();
-
-        // Viewport state
-        this.viewport = {
-            x: options.viewport?.x || 0,
-            y: options.viewport?.y || 0,
-            zoom: options.viewport?.zoom || 1
-        };
-
-        // Metadata
-        this.metadata = {
-            author: '',
-            version: '1.0',
-            ...options.metadata
-        };
-
+        this.viewport = { x: 0, y: 0, zoom: 1, ...options.viewport };
         this.eventBus = EventBus.getInstance();
     }
 
-    /**
-     * Add a shape to the diagram
-     * @param {Shape} shape - Shape to add
-     */
+    #touch() { this.modified = new Date().toISOString(); }
+
+    // ------------------------------------------------------------ shapes
+
+    /** @param {number|null} index - z-order position; null = on top */
     addShape(shape, index = null) {
         shape.diagramType = this.type;
-        if (index === null || index >= this.shapes.size) {
-            this.shapes.set(shape.id, shape);
-        } else {
-            // Re-insert at a given z-order position (used when undoing a delete)
-            const entries = Array.from(this.shapes.entries()).filter(([id]) => id !== shape.id);
-            entries.splice(Math.max(0, index), 0, [shape.id, shape]);
-            this.shapes = new Map(entries);
-        }
-        this.modified = new Date().toISOString();
+        this.shapes.set(shape.id, shape);
+        if (index !== null) this.moveShapeToIndex(shape.id, index);
+        this.#touch();
         this.eventBus.emit(Events.SHAPE_ADDED, { shape, diagram: this });
     }
 
-    /**
-     * Z-order index of a shape (0 = back)
-     * @param {string} shapeId
-     * @returns {number}
-     */
-    indexOfShape(shapeId) {
-        return Array.from(this.shapes.keys()).indexOf(shapeId);
-    }
-
-    /**
-     * The shape drawn directly above the given one, if any
-     * @param {string} shapeId
-     * @returns {Shape|null}
-     */
-    getShapeAbove(shapeId) {
-        const ids = Array.from(this.shapes.keys());
-        const i = ids.indexOf(shapeId);
-        return i >= 0 && i < ids.length - 1 ? this.shapes.get(ids[i + 1]) : null;
-    }
-
-    /**
-     * Move a shape to a new z-order index and reorder its DOM element to match
-     * @param {string} shapeId
-     * @param {number} index
-     */
-    moveShapeToIndex(shapeId, index) {
-        const shape = this.shapes.get(shapeId);
-        if (!shape) return;
-        const entries = Array.from(this.shapes.entries()).filter(([id]) => id !== shapeId);
-        const clamped = Math.max(0, Math.min(index, entries.length));
-        entries.splice(clamped, 0, [shapeId, shape]);
-        this.shapes = new Map(entries);
-
-        if (shape.element && shape.element.parentNode) {
-            const above = this.getShapeAbove(shapeId);
-            shape.element.parentNode.insertBefore(shape.element, above?.element || null);
-        }
-        this.modified = new Date().toISOString();
-    }
-
-    /**
-     * Remove a shape from the diagram
-     * @param {string} shapeId - Shape ID
-     * @returns {Shape|null} Removed shape
-     */
     removeShape(shapeId) {
         const shape = this.shapes.get(shapeId);
-        if (shape) {
-            shape.remove();
-            this.shapes.delete(shapeId);
-            this.modified = new Date().toISOString();
-            this.eventBus.emit(Events.SHAPE_REMOVED, { shape, diagram: this });
+        if (!shape) return;
+        shape.remove();
+        this.shapes.delete(shapeId);
+        this.#touch();
+        this.eventBus.emit(Events.SHAPE_REMOVED, { shape, diagram: this });
+    }
+
+    getShape(shapeId) { return this.shapes.get(shapeId); }
+    getShapes() { return Array.from(this.shapes.values()); }
+    indexOfShape(shapeId) { return Array.from(this.shapes.keys()).indexOf(shapeId); }
+
+    moveShapeToIndex(shapeId, index) {
+        const entries = Array.from(this.shapes.entries());
+        const from = entries.findIndex(([id]) => id === shapeId);
+        if (from < 0) return;
+        const [entry] = entries.splice(from, 1);
+        entries.splice(Math.max(0, Math.min(index, entries.length)), 0, entry);
+        this.shapes = new Map(entries);
+        this.placeElement(entry[1]);
+        this.#touch();
+    }
+
+    /** Put a shape's element at its z-order position within its layer */
+    placeElement(shape) {
+        const layer = shape.element?.parentNode;
+        if (!layer) return;
+        const shapes = this.getShapes();
+        const above = shapes.slice(shapes.indexOf(shape) + 1).find(s => s.element?.parentNode === layer);
+        layer.insertBefore(shape.element, above ? above.element : null);
+    }
+
+    /** The given shapes plus everything they carry: container contents, bars on a lifeline */
+    withContents(shapes) {
+        const all = new Set(shapes);
+        for (const s of all) {
+            this.shapes.forEach(other => { if (s.carries(other)) all.add(other); });
         }
-        return shape;
+        return Array.from(all);
     }
 
-    /**
-     * Get a shape by ID
-     * @param {string} shapeId - Shape ID
-     * @returns {Shape|undefined}
-     */
-    getShape(shapeId) {
-        return this.shapes.get(shapeId);
-    }
+    // ------------------------------------------------------------ connections
 
-    /**
-     * Get all shapes
-     * @returns {Shape[]}
-     */
-    getShapes() {
-        return Array.from(this.shapes.values());
-    }
-
-    /**
-     * Add a connection to the diagram
-     * @param {Connection} connection - Connection to add
-     */
     addConnection(connection) {
         connection.diagramType = this.type;
-
-        // Link to shapes
-        if (connection.source.shapeId) {
-            connection.sourceShape = this.shapes.get(connection.source.shapeId);
-        }
-        if (connection.target.shapeId) {
-            connection.targetShape = this.shapes.get(connection.target.shapeId);
-        }
-        connection.normalizeEnds();
-
+        connection.sourceShape = this.shapes.get(connection.source.shapeId) || null;
+        connection.targetShape = this.shapes.get(connection.target.shapeId) || null;
         this.connections.set(connection.id, connection);
-        this.modified = new Date().toISOString();
+        this.updateParallels();
+        this.#touch();
         this.eventBus.emit(Events.CONNECTION_ADDED, { connection, diagram: this });
     }
 
-    /**
-     * Remove a connection from the diagram
-     * @param {string} connectionId - Connection ID
-     * @returns {Connection|null} Removed connection
-     */
     removeConnection(connectionId) {
         const connection = this.connections.get(connectionId);
-        if (connection) {
-            connection.remove();
-            this.connections.delete(connectionId);
-            this.modified = new Date().toISOString();
-            this.eventBus.emit(Events.CONNECTION_REMOVED, { connection, diagram: this });
-        }
-        return connection;
+        if (!connection) return;
+        connection.remove();
+        this.connections.delete(connectionId);
+        this.updateParallels();
+        this.#touch();
+        this.eventBus.emit(Events.CONNECTION_REMOVED, { connection, diagram: this });
     }
 
-    /**
-     * Get a connection by ID
-     * @param {string} connectionId - Connection ID
-     * @returns {Connection|undefined}
-     */
-    getConnection(connectionId) {
-        return this.connections.get(connectionId);
+    /** Attach one end of a connection to a shape */
+    attach(connection, end, shape, state = {}) {
+        connection[end] = { shapeId: shape.id, anchor: 'auto', offsetY: null, ...state };
+        connection[`${end}Shape`] = shape;
+        this.updateParallels();
+        connection.updateElement();
+        this.eventBus.emit(Events.CONNECTION_UPDATED, { connection, property: end });
     }
 
-    /**
-     * Get all connections
-     * @returns {Connection[]}
-     */
-    getConnections() {
-        return Array.from(this.connections.values());
+    /** Number the connections that join the same two shapes, so they are drawn apart */
+    updateParallels() {
+        const groups = new Map();
+        this.connections.forEach(c => {
+            if (c.isPinned('source') && c.isPinned('target')) return;
+            const key = [c.source.shapeId, c.target.shapeId].sort().join('|');
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(c);
+        });
+        groups.forEach(group => group.forEach((c, index) => {
+            if (c.parallel.index === index && c.parallel.count === group.length) return;
+            c.parallel = { index, count: group.length };
+            c.updateElement();
+        }));
     }
 
-    /**
-     * Get connections for a shape
-     * @param {string} shapeId - Shape ID
-     * @returns {Connection[]}
-     */
-    getConnectionsForShape(shapeId) {
-        return this.getConnections().filter(conn =>
-            conn.source.shapeId === shapeId || conn.target.shapeId === shapeId
-        );
+    getConnection(connectionId) { return this.connections.get(connectionId); }
+    getConnections() { return Array.from(this.connections.values()); }
+
+    /** Connections touching any of the shapes */
+    getConnectionsOf(shapes) {
+        const ids = new Set(shapes.map(s => s.id));
+        return this.getConnections().filter(c => ids.has(c.source.shapeId) || ids.has(c.target.shapeId));
     }
 
-    /**
-     * Find shape at point
-     * @param {Point} point - Point to check
-     * @returns {Shape|null}
-     */
-    findShapeAtPoint(point) {
-        // Search in reverse order (top-most first)
-        const shapes = this.getShapes().reverse();
-        for (const shape of shapes) {
-            if (shape.containsPoint(point)) {
-                return shape;
-            }
-        }
-        return null;
+    /** Connections with both ends on the given shapes */
+    getConnectionsWithin(shapes) {
+        const ids = new Set(shapes.map(s => s.id));
+        return this.getConnections().filter(c => ids.has(c.source.shapeId) && ids.has(c.target.shapeId));
     }
 
-    /**
-     * Find connection at point
-     * @param {Point} point - Point to check
-     * @param {number} threshold - Distance threshold
-     * @returns {Connection|null}
-     */
-    findConnectionAtPoint(point, threshold = 10) {
-        for (const conn of this.getConnections()) {
-            if (conn.isPointNear(point, threshold)) {
-                return conn;
-            }
-        }
-        return null;
-    }
+    // ------------------------------------------------------------ whole diagram
 
-    /**
-     * Find element (shape or connection) at point
-     * @param {Point} point - Point to check
-     * @returns {Shape|Connection|null}
-     */
-    findElementAtPoint(point) {
-        // Shapes have priority
-        const shape = this.findShapeAtPoint(point);
-        if (shape) return shape;
+    isEmpty() { return this.shapes.size === 0; }
 
-        return this.findConnectionAtPoint(point);
-    }
-
-    /**
-     * Clear the diagram
-     */
-    clear() {
-        this.connections.forEach(conn => conn.remove());
-        this.shapes.forEach(shape => shape.remove());
-        this.connections.clear();
-        this.shapes.clear();
-        this.modified = new Date().toISOString();
-    }
-
-    /**
-     * Bounding box of all shapes and connection paths
-     * @returns {{x:number,y:number,width:number,height:number}|null}
-     */
+    /** Box around everything, or null when empty */
     getContentBounds() {
         const boxes = [
-            ...this.getShapes().map(s => ({ x: s.x, y: s.y, width: s.width, height: s.height })),
+            ...this.getShapes().map(s => s.getVisualBounds()),
             ...this.getConnections().map(c => c.getPathBounds()).filter(Boolean)
         ];
-        // Sequence lifelines extend below the shape box
-        this.getShapes().forEach(s => {
-            if (typeof s.lifelineLength === 'number') {
-                boxes.push({ x: s.x, y: s.y, width: s.width, height: s.height + s.lifelineLength });
-            }
-        });
-        if (boxes.length === 0) return null;
+        if (!boxes.length) return null;
         const x = Math.min(...boxes.map(b => b.x));
         const y = Math.min(...boxes.map(b => b.y));
-        const right = Math.max(...boxes.map(b => b.x + b.width));
-        const bottom = Math.max(...boxes.map(b => b.y + b.height));
-        return { x, y, width: right - x, height: bottom - y };
+        return {
+            x,
+            y,
+            width: Math.max(...boxes.map(b => b.x + b.width)) - x,
+            height: Math.max(...boxes.map(b => b.y + b.height)) - y
+        };
     }
 
-    /**
-     * Whether the diagram has any content
-     * @returns {boolean}
-     */
-    isEmpty() {
-        return this.shapes.size === 0 && this.connections.size === 0;
-    }
-
-    /**
-     * Serialize to JSON
-     * @returns {Object}
-     */
     toJSON() {
         return {
             id: this.id,
@@ -290,52 +167,27 @@ export class Diagram {
             created: this.created,
             modified: this.modified,
             viewport: { ...this.viewport },
-            metadata: { ...this.metadata },
             shapes: this.getShapes().map(s => s.toJSON()),
             connections: this.getConnections().map(c => c.toJSON())
         };
     }
 
-    /**
-     * Create diagram from JSON. Shapes and connections are created through
-     * ShapeFactory / Connection.fromJSON unless custom factories are given.
-     * Nothing is rendered; the caller mounts the elements.
-     * @param {Object} data - JSON data
-     * @param {Function} [shapeFactory] - Shape creation function
-     * @param {Function} [connectionFactory] - Connection creation function
-     * @returns {Diagram}
-     */
-    static fromJSON(data, shapeFactory = null, connectionFactory = null) {
-        const diagram = new Diagram({
-            id: data.id,
-            type: data.type,
-            name: data.name,
-            created: data.created,
-            modified: data.modified,
-            viewport: data.viewport,
-            metadata: data.metadata
-        });
-
-        const makeShape = shapeFactory || (d => ShapeFactory.fromJSON({ ...d, diagramType: d.diagramType || data.type }));
-        const makeConnection = connectionFactory || (d => Connection.fromJSON(d));
-
-        (data.shapes || []).forEach(shapeData => {
-            const shape = makeShape(shapeData);
-            shape.diagramType = diagram.type;
+    /** Build a diagram from JSON. Nothing is rendered. */
+    static fromJSON(data) {
+        const diagram = new Diagram(data);
+        for (const s of data.shapes || []) {
+            // Skip anything this version doesn't know instead of refusing the file
+            if (!ShapeFactory.has(diagram.type, s.type)) continue;
+            const shape = ShapeFactory.fromJSON({ ...s, diagramType: diagram.type });
             diagram.shapes.set(shape.id, shape);
-        });
-
-        (data.connections || []).forEach(connData => {
-            const conn = makeConnection(connData);
+        }
+        for (const c of data.connections || []) {
+            const conn = Connection.fromJSON({ ...c, diagramType: diagram.type });
             conn.sourceShape = diagram.shapes.get(conn.source.shapeId) || null;
             conn.targetShape = diagram.shapes.get(conn.target.shapeId) || null;
-            // Drop dangling connections rather than drawing them to (0, 0)
-            if (!conn.sourceShape || !conn.targetShape) return;
-            conn.diagramType = diagram.type;
-            conn.normalizeEnds();
-            diagram.connections.set(conn.id, conn);
-        });
-
+            if (conn.sourceShape && conn.targetShape) diagram.connections.set(conn.id, conn);
+        }
+        diagram.updateParallels();
         return diagram;
     }
 }
